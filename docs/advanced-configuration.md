@@ -67,6 +67,17 @@ loadbalancers:
 When `backendNetwork` is set, load balancers are deployed only to the listed
 zones. Omit it to let the platform apply its default backend network.
 
+`vpcID` and `subnetID` may be bare IDs, which are qualified against the
+configured project, or fully-qualified resource refs
+(`/networking/projects/...`), so the backend network may live in another
+project.
+
+`backendNetwork` is applied only when a load balancer is created. To move an
+existing one while keeping its IP, set `ccm.evroc.com/public-ip-ref` on the
+Service to the ref of the IP the CCM allocated for it, then recreate the
+Service. The IP is kept when the Service is deleted, but Cluster API still
+deletes it when it deletes the cluster.
+
 `stackType` is one of `ipv4-only` (default), `dual-stack`, or `ipv6-only`.
 Load balancer frontends are always IPv4; `ipv6-only` makes the load balancer
 reach backends over IPv6.

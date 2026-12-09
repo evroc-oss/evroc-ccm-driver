@@ -542,6 +542,29 @@ func TestEnsureLoadBalancerDeletedAlwaysDeletesManagedIP(t *testing.T) {
 	}
 }
 
+// A service annotated with its own managed IP has claimed it: deletion keeps
+// the IP, and the finalizer is still released so a replacement service can
+// attach the same address.
+func TestEnsureLoadBalancerDeletedKeepsClaimedManagedIP(t *testing.T) {
+	ctx := context.Background()
+	client, ips := &recordingLBClient{}, &recordingPublicIPs{ip: testPublicIP("managed-ip", "192.0.2.1")}
+	lb := newTestLB(client, ips)
+	service := testService("api", "default")
+	ipName := lb.publicIPName(lb.GetLoadBalancerName(ctx, "cluster", service))
+	service.Annotations = map[string]string{
+		annotationPublicIPRef: "/networking/projects/p/regions/r/publicIPs/" + ipName,
+	}
+	if err := lb.EnsureLoadBalancerDeleted(ctx, "cluster", service); err != nil {
+		t.Fatalf("claimed IP blocked deletion: %v", err)
+	}
+	if ips.deleted {
+		t.Error("deleted the managed IP the annotation claimed")
+	}
+	if _, exists, err := lb.GetLoadBalancer(ctx, "cluster", service); err != nil || exists {
+		t.Fatalf("claimed IP kept the finalizer: exists=%v err=%v", exists, err)
+	}
+}
+
 func TestListenerAndBackendHelpers(t *testing.T) {
 	for _, tt := range []struct {
 		name string

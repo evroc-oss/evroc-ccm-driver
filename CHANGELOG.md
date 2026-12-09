@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
+### Changed
+
+- Accept fully-qualified resource refs in `loadbalancers.backendNetwork` (`vpcID` and `subnetID`), so backend networks can live outside the configured project. Bare IDs keep being qualified against the context project.
+
+## [0.4.3] - 2026-12-02
+
+### Fixed
+
+- Keep a CCM-allocated public IP when the Service is deleted if its `ccm.evroc.com/public-ip-ref` annotation names that IP, so a recreated Service (for example after changing `loadbalancers.backendNetwork`) can keep the same address.
+
 ## [0.4.2] - 2026-11-19
 
 ### Removed
@@ -76,7 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Initial version.
 
-[Unreleased]: https://github.com/evroc-oss/evroc-ccm-driver/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/evroc-oss/evroc-ccm-driver/compare/v0.5.0...HEAD
 [0.1.2]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.1.2
 [0.1.3]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.1.3
 [0.2.0]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.2.0
@@ -90,3 +102,5 @@ Initial version.
 [0.4.0]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.4.0
 [0.4.1]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.4.1
 [0.4.2]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.4.2
+[0.4.3]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.4.3
+[0.5.0]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.5.0

@@ -198,16 +198,39 @@ func TestValidate(t *testing.T) {
 			wantErr: "loadbalancers.backendNetwork.subnets must contain at least one subnet",
 		},
 		{
-			name: "backend network VPC must be an ID rather than a ref",
+			name: "backend network accepts fully-qualified resource refs",
 			mutate: func(c *Config) {
 				c.LoadBalancers.BackendNetwork = &LoadBalancerBackendNetworkConfig{
-					VPCID: "/networking/projects/project/regions/region/virtualPrivateClouds/vpc-prod",
+					VPCID: "/networking/projects/other-project/regions/region/virtualPrivateClouds/vpc-prod",
+					Subnets: []LoadBalancerBackendSubnetConfig{
+						{Zone: "a", SubnetID: "/networking/projects/other-project/regions/region/subnets/subnet-a"},
+					},
+				}
+			},
+		},
+		{
+			name: "backend network VPC rejects invalid characters",
+			mutate: func(c *Config) {
+				c.LoadBalancers.BackendNetwork = &LoadBalancerBackendNetworkConfig{
+					VPCID: "vpc_prod",
 					Subnets: []LoadBalancerBackendSubnetConfig{
 						{Zone: "a", SubnetID: "subnet-a"},
 					},
 				}
 			},
-			wantErr: "loadbalancers.backendNetwork.vpcID must contain only alphanumeric",
+			wantErr: "loadbalancers.backendNetwork.vpcID must be a bare ID or a fully-qualified resource ref",
+		},
+		{
+			name: "backend network VPC ref requires a valid final segment",
+			mutate: func(c *Config) {
+				c.LoadBalancers.BackendNetwork = &LoadBalancerBackendNetworkConfig{
+					VPCID: "/networking/projects/p/regions/r/virtualPrivateClouds/",
+					Subnets: []LoadBalancerBackendSubnetConfig{
+						{Zone: "a", SubnetID: "subnet-a"},
+					},
+				}
+			},
+			wantErr: "loadbalancers.backendNetwork.vpcID must be a bare ID or a fully-qualified resource ref",
 		},
 		{
 			name: "backend subnet requires a zone",
@@ -243,7 +266,19 @@ func TestValidate(t *testing.T) {
 					},
 				}
 			},
-			wantErr: "loadbalancers.backendNetwork.subnets[0].subnetID must contain only alphanumeric",
+			wantErr: "loadbalancers.backendNetwork.subnets[0].subnetID must be a bare ID or a fully-qualified resource ref",
+		},
+		{
+			name: "backend subnet ref requires a valid final segment",
+			mutate: func(c *Config) {
+				c.LoadBalancers.BackendNetwork = &LoadBalancerBackendNetworkConfig{
+					VPCID: "vpc-prod",
+					Subnets: []LoadBalancerBackendSubnetConfig{
+						{Zone: "a", SubnetID: "/"},
+					},
+				}
+			},
+			wantErr: "loadbalancers.backendNetwork.subnets[0].subnetID must be a bare ID or a fully-qualified resource ref",
 		},
 		{
 			name: "backend network rejects duplicate zones",
@@ -305,6 +340,29 @@ func TestIdentifiers(t *testing.T) {
 	}
 }
 
+func TestIsResourceRef(t *testing.T) {
+	tests := map[string]bool{
+		// Bare IDs are not refs.
+		"vpc-prod": false,
+		// A ref is a path ending in a valid identifier.
+		"/networking/projects/p/regions/r/subnets/subnet-a":         true,
+		"/networking/projects/p/regions/r/virtualPrivateClouds/vpc": true,
+		// The final segment decides; earlier segments are the admission
+		// webhook's to judge.
+		"/networking/projects/my_project/regions/r/subnets/subnet-a": true,
+		"/project/subnets/subnet_bad":                                false,
+		// Malformed paths.
+		"":           false,
+		"/":          false,
+		"/trailing/": false,
+	}
+	for id, want := range tests {
+		if got := isResourceRef(id); got != want {
+			t.Errorf("isResourceRef(%q) = %v, want %v", id, got, want)
+		}
+	}
+}
+
 func TestResourceRefs(t *testing.T) {
 	cfg := validConfig()
 	const subnetPrefix = "/networking/projects/my-project/regions/se-sto/subnets/"
@@ -312,6 +370,11 @@ func TestResourceRefs(t *testing.T) {
 
 	if got := cfg.SubnetRef("subnet-a"); got != subnetPrefix+"subnet-a" {
 		t.Errorf("SubnetRef() = %q, want %q", got, subnetPrefix+"subnet-a")
+	}
+
+	const otherProjectSubnet = "/networking/projects/other-project/regions/se-sto/subnets/subnet-a"
+	if got := cfg.SubnetRef(otherProjectSubnet); got != otherProjectSubnet {
+		t.Errorf("SubnetRef() fully-qualified = %q, want %q", got, otherProjectSubnet)
 	}
 
 	for _, tt := range []struct {
@@ -326,6 +389,11 @@ func TestResourceRefs(t *testing.T) {
 			name: "configured ID",
 			id:   "vpc-prod",
 			want: vpcPrefix + "vpc-prod",
+		},
+		{
+			name: "configured ref",
+			id:   "/networking/projects/other-project/regions/se-sto/virtualPrivateClouds/vpc-prod",
+			want: "/networking/projects/other-project/regions/se-sto/virtualPrivateClouds/vpc-prod",
 		},
 	} {
 		t.Run("VPC "+tt.name, func(t *testing.T) {

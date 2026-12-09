@@ -85,7 +85,7 @@ kubectl create secret generic evroc-ccm-config \
 
 ```bash
 helm install evroc-ccm oci://ghcr.io/evroc-oss/charts/evroc-ccm \
-  --version 0.4.2 \
+  --version 0.5.0 \
   --namespace evroc-system \
   --set evroc.existingConfigSecret=evroc-ccm-config
 ```
@@ -188,7 +188,7 @@ the CCM in the following ways:
 
 | Annotation | Default | Meaning |
 |------------|---------|---------|
-| `ccm.evroc.com/public-ip-ref` | none | Use a pre-existing public IP instead of allocating one. Requires the full evroc resource ID: `/networking/projects/PROJECT_ID/regions/se-sto/publicIPs/IP_NAME`. When the Service is deleted, the referenced public IP is not deleted. See the [static IP example](examples/03-static-ip.yaml) for a complete manifest. |
+| `ccm.evroc.com/public-ip-ref` | none | Use a pre-existing public IP instead of allocating one. Requires the full evroc resource ID: `/networking/projects/PROJECT_ID/regions/se-sto/publicIPs/IP_NAME`. When the Service is deleted, the referenced public IP is not deleted. Setting it to the CCM-allocated IP keeps that IP across Service recreation; see [load balancer networking](docs/advanced-configuration.md#load-balancer-networking). See the [static IP example](examples/03-static-ip.yaml) for a complete manifest. |
 | `ccm.evroc.com/proxy-protocol` | `false` | Send the PROXY protocol header so backends can recover the client address. **Only enable this if the backend parses it** — otherwise it is read as application data and every connection breaks |
 | `ccm.evroc.com/health-check-port` | each traffic port | Health check the node port of this Service port (by name or number) instead of each traffic port. The port is also exposed as a listener, like every Service port. Not allowed with `externalTrafficPolicy: Local` |
 | `ccm.evroc.com/health-check-path` | none | Health check with an HTTP GET of this path instead of a TCP connect, so a backend that accepts connections but is not ready is drained. Not allowed with `externalTrafficPolicy: Local` |

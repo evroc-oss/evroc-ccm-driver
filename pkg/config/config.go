@@ -10,7 +10,9 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 
+	evroc "github.com/evroc-oss/evroc-go-sdk"
 	sdkconfig "github.com/evroc-oss/evroc-go-sdk/config"
 	"gopkg.in/yaml.v3"
 )
@@ -120,7 +122,9 @@ type LoadBalancerConfig struct {
 }
 
 // LoadBalancerBackendNetworkConfig selects the VPC and per-zone subnets to
-// which load balancers are attached.
+// which load balancers are attached. Bare IDs are qualified against
+// context.project; fully-qualified resource refs are used verbatim, so the
+// network may live in another project.
 type LoadBalancerBackendNetworkConfig struct {
 	VPCID   string                            `json:"vpcID" yaml:"vpcID"`
 	Subnets []LoadBalancerBackendSubnetConfig `json:"subnets" yaml:"subnets"`
@@ -236,8 +240,8 @@ func (c *Config) Validate() error {
 		if network.VPCID == "" {
 			return fmt.Errorf("loadbalancers.backendNetwork.vpcID is required")
 		}
-		if !isValidIdentifier(network.VPCID) {
-			return fmt.Errorf("loadbalancers.backendNetwork.vpcID must contain only alphanumeric characters and hyphens")
+		if !isValidIdentifier(network.VPCID) && !isResourceRef(network.VPCID) {
+			return fmt.Errorf("loadbalancers.backendNetwork.vpcID must be a bare ID or a fully-qualified resource ref")
 		}
 		if len(network.Subnets) == 0 {
 			return fmt.Errorf("loadbalancers.backendNetwork.subnets must contain at least one subnet")
@@ -250,8 +254,8 @@ func (c *Config) Validate() error {
 			if subnet.SubnetID == "" {
 				return fmt.Errorf("loadbalancers.backendNetwork.subnets[%d].subnetID is required", i)
 			}
-			if !isValidIdentifier(subnet.SubnetID) {
-				return fmt.Errorf("loadbalancers.backendNetwork.subnets[%d].subnetID must contain only alphanumeric characters and hyphens", i)
+			if !isValidIdentifier(subnet.SubnetID) && !isResourceRef(subnet.SubnetID) {
+				return fmt.Errorf("loadbalancers.backendNetwork.subnets[%d].subnetID must be a bare ID or a fully-qualified resource ref", i)
 			}
 			if _, exists := zones[subnet.Zone]; exists {
 				return fmt.Errorf("loadbalancers.backendNetwork.subnets contains duplicate zone %q", subnet.Zone)
@@ -287,7 +291,11 @@ func (c *Config) VPCRef() string {
 // qualify turns a configured resource ID into a fully-qualified evroc ref.
 // The load balancer admission webhook rejects bare names in
 // spec.backendNetwork, so IDs configured for readability are expanded here.
+// Fully-qualified resource refs pass through untouched.
 func (c *Config) qualify(collection, id string) string {
+	if isResourceRef(id) {
+		return id
+	}
 	return fmt.Sprintf("/networking/projects/%s/regions/%s/%s/%s",
 		c.Context.Project, c.Context.Region, collection, id)
 }
@@ -337,4 +345,11 @@ var validIdentifierRe = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
 
 func isValidIdentifier(id string) bool {
 	return validIdentifierRe.MatchString(id)
+}
+
+// isResourceRef reports whether id is a fully-qualified evroc resource ref:
+// a leading slash with a valid resource identifier as its final segment. The
+// full ref shape is validated by the load balancer admission webhook.
+func isResourceRef(id string) bool {
+	return strings.HasPrefix(id, "/") && isValidIdentifier(evroc.NameFromRef(id))
 }
