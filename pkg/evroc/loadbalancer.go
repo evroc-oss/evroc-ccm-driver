@@ -109,7 +109,7 @@ func (lb *loadBalancer) GetLoadBalancer(ctx context.Context, clusterName string,
 		if errors.Is(err, evroc.ErrNotFound) {
 			// The service controller skips cleanup and removes its finalizer when
 			// exists is false. A missing frontend must not hide a partial stack.
-			exists, err := lb.hasManagedDependents(ctx, lbName)
+			exists, err := lb.hasManagedDependents(ctx, lbName, service)
 			return &v1.LoadBalancerStatus{}, exists, err
 		}
 		return nil, false, fmt.Errorf("failed to get load balancer %q: %w", lbName, err)
@@ -178,12 +178,16 @@ func (lb *loadBalancer) EnsureLoadBalancerDeleted(ctx context.Context, clusterNa
 		return fmt.Errorf("failed to delete load balancer %q: %w", lbName, err)
 	}
 
-	// The managed IP has a name only the CCM allocates, so it is deleted even
-	// when the service now carries an annotated IP: the annotation may have
-	// been added after the managed IP was allocated, and skipping the delete
-	// would leak it. The annotated IP is never touched.
+	// The CCM deletes only the IP it allocated for this service, and never
+	// an IP the annotation names:
+	//   - annotation names another IP: delete the allocated one, which may
+	//     exist from before the annotation was added and would otherwise leak.
+	//   - annotation names the allocated IP: keep it. The user has claimed it
+	//     to keep the address after the service is gone.
 	ipName := lb.publicIPName(lbName)
-	if err := lb.deleteManagedIP(ctx, ipName); err != nil && !errors.Is(err, evroc.ErrNotFound) {
+	if retainsManagedIP(service, ipName) {
+		lb.logger.Info("keeping managed public IP claimed by annotation", "name", ipName)
+	} else if err := lb.deleteManagedIP(ctx, ipName); err != nil && !errors.Is(err, evroc.ErrNotFound) {
 		return fmt.Errorf("failed to delete public IP %q: %w", ipName, err)
 	}
 
@@ -199,12 +203,16 @@ func (lb *loadBalancer) EnsureLoadBalancerDeleted(ctx context.Context, clusterNa
 	return nil
 }
 
-func (lb *loadBalancer) hasManagedDependents(ctx context.Context, name string) (bool, error) {
+func (lb *loadBalancer) hasManagedDependents(ctx context.Context, name string, service *v1.Service) (bool, error) {
 	if exists, err := lb.lb.HasDependents(ctx, name); err != nil || exists {
 		return exists, err
 	}
 	// Only inspect the deterministic managed IP, never an annotated external IP.
-	ip, err := lb.ips.Get(ctx, lb.publicIPName(name))
+	ipName := lb.publicIPName(name)
+	if retainsManagedIP(service, ipName) {
+		return false, nil
+	}
+	ip, err := lb.ips.Get(ctx, ipName)
 	if errors.Is(err, evroc.ErrNotFound) {
 		return false, nil
 	}
@@ -265,10 +273,27 @@ func (lb *loadBalancer) ensureLoadBalancer(ctx context.Context, lbName string, s
 	return evrocLB, nil
 }
 
+// annotatedPublicIPName returns the name of the PublicIP named by the
+// public-ip-ref annotation, or "" when the annotation is absent or empty.
+func annotatedPublicIPName(service *v1.Service) string {
+	ref := strings.TrimSpace(service.Annotations[annotationPublicIPRef])
+	if ref == "" {
+		return ""
+	}
+	return path.Base(strings.TrimSuffix(ref, "/"))
+}
+
+// retainsManagedIP reports whether the service's public-ip-ref annotation
+// names its own managed IP. Deletion then leaves that IP in place, so a
+// replacement service can reuse the address through the same annotation.
+func retainsManagedIP(service *v1.Service, managedIPName string) bool {
+	return annotatedPublicIPName(service) == managedIPName
+}
+
 // ensurePublicIP ensures the selected PublicIP exists and returns its ref.
 func (lb *loadBalancer) ensurePublicIP(ctx context.Context, lbName string, service *v1.Service) (string, error) {
 	if ref := strings.TrimSpace(service.Annotations[annotationPublicIPRef]); ref != "" {
-		ipName := path.Base(strings.TrimSuffix(ref, "/"))
+		ipName := annotatedPublicIPName(service)
 		if ipName == "." || ipName == "/" || ipName == "" {
 			return "", fmt.Errorf("invalid annotated public IP ref %q", ref)
 		}

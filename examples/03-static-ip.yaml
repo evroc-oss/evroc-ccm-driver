@@ -12,8 +12,8 @@
 #
 # Step 1: Allocate the IP ahead of time via the evroc CLI or SDK:
 #
-#   evroc networking public-ips create --name my-static-ip --region se-sto
-#   evroc networking public-ips get my-static-ip
+#   evroc networking publicip create my-static-ip
+#   evroc networking publicip get my-static-ip
 #   # Note the fully qualified ref from the output
 #
 # Step 2: Apply this manifest with the ref:
@@ -23,11 +23,14 @@
 # Step 3: Point your DNS to the IP. Even if you delete and recreate the Service,
 #          the same IP will be reused as long as the annotation stays the same.
 #
+# To keep an IP the CCM allocated, point this annotation at it before
+# recreating the Service.
+#
 # Cleanup:
 #   kubectl delete -f examples/03-static-ip.yaml
 #   # The LB stack is deleted, but the PublicIP is preserved.
 #   # Delete it manually when no longer needed:
-#   evroc networking public-ips delete my-static-ip
+#   evroc networking publicip delete my-static-ip
 
 ---
 apiVersion: apps/v1
