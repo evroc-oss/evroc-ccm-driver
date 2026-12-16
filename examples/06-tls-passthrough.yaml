@@ -1,0 +1,89 @@
+# Example 6: TLS Passthrough by Server Name (SNI)
+#
+# The ccm.evroc.com/tls-hostnames annotation turns every port of the Service
+# into a TLS passthrough listener. The load balancer reads the server name
+# (SNI) the client sends, without decrypting anything, and passes connections
+# for the listed hostnames through to the backend. The backend terminates TLS
+# itself, so its certificate and private key never leave the cluster.
+# Connections with any other server name, or none, are rejected by the load
+# balancer.
+#
+# Creates:
+#   - 1 LoadBalancer with a TLS listener on port 443
+#   - 1 TLSRoute matching app.example.com and *.app.example.com
+#   - 1 BackendService and 1 BackendPool
+#
+# The demo backend serves the self-signed certificate shipped in its image.
+#
+# Usage:
+#   kubectl apply -f examples/06-tls-passthrough.yaml
+#   kubectl get svc tls-demo -w                          # wait for EXTERNAL-IP
+#
+#   # A listed hostname reaches the backend, which presents its own certificate:
+#   curl -sk --resolve app.example.com:443:<EXTERNAL-IP> https://app.example.com/
+#
+#   # Any other server name is rejected by the load balancer:
+#   curl -sk --resolve other.example.org:443:<EXTERNAL-IP> https://other.example.org/
+#
+# Cleanup:
+#   kubectl delete -f examples/06-tls-passthrough.yaml
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tls-demo
+  namespace: default
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: tls-demo
+  template:
+    metadata:
+      labels:
+        app: tls-demo
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: registry.k8s.io/e2e-test-images/agnhost:2.53
+          # The agnhost image ships a self-signed certificate and key.
+          args: ["netexec", "--http-port=8080", "--tls-cert-file=/localhost.crt", "--tls-private-key-file=/localhost.key"]
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tls-demo
+  namespace: default
+  annotations:
+    ccm.evroc.com/tls-hostnames: "app.example.com,*.app.example.com"
+spec:
+  type: LoadBalancer
+  selector:
+    app: tls-demo
+  ports:
+    - name: https
+      port: 443
+      targetPort: 8080
+      protocol: TCP

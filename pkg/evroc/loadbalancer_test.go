@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -36,12 +37,17 @@ type recordingLBClient struct {
 	deletedName  string
 	deletedPorts []string
 	deleteErr    error
+	attached     []string
 	dependents   bool
 	discoveryErr error
 }
 
 func (c *recordingLBClient) HasDependents(context.Context, string) (bool, error) {
 	return c.dependents, c.discoveryErr
+}
+
+func (c *recordingLBClient) SharedAttachments(context.Context, string) ([]string, error) {
+	return c.attached, nil
 }
 
 func (c *recordingLBClient) Ensure(_ context.Context, opts lbEnsureOptions) (*lbtypes.Loadbalancer, error) {
@@ -191,6 +197,92 @@ func TestGetLoadBalancerName(t *testing.T) {
 	}
 }
 
+func TestToLBStatus(t *testing.T) {
+	const ip = "203.0.113.1"
+	for _, tt := range []struct {
+		name, address, hostnames string
+		shared                   bool
+		want                     []v1.LoadBalancerIngress
+	}{
+		{"dedicated TLS", ip, "app.example.com", false, []v1.LoadBalancerIngress{{IP: ip}}},
+		{"shared", ip, "a.example.com, b.example.com", true, []v1.LoadBalancerIngress{{Hostname: "a.example.com"}, {Hostname: "b.example.com"}}},
+		{"omit wildcard", ip, "*.example.com, app.example.com", true, []v1.LoadBalancerIngress{{Hostname: "app.example.com"}}},
+		{"shared pending", "", "a.example.com", true, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			service := testService("api", "default")
+			service.Annotations = map[string]string{annotationTLSHostnames: tt.hostnames}
+			if tt.shared {
+				service.Annotations[annotationSharedLoadBalancer] = "shared"
+			}
+			lb := &lbtypes.Loadbalancer{}
+			lb.Status.Networking = &lbtypes.LoadbalancerStatusNetworking{PublicIPv4Address: &tt.address}
+			if got := toLBStatus(lb, service).Ingress; !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("ingress = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestEnsureLoadBalancerAttachment(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		dedicated bool
+		attached  []string
+		shared    string
+		reject    bool
+	}{
+		{name: "dedicated to shared", dedicated: true, shared: "a", reject: true},
+		{name: "shared to dedicated", attached: []string{"a"}, reject: true},
+		{name: "shared to different shared", attached: []string{"a"}, shared: "b", reject: true},
+		{name: "additional attachment", attached: []string{"a", "b"}, shared: "a", reject: true},
+		{name: "same dedicated", dedicated: true},
+		{name: "same shared", attached: []string{"a"}, shared: "a"},
+		{name: "first shared attachment", shared: "a"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			service := testService("api", "default")
+			service.Annotations = map[string]string{annotationTLSHostnames: "api.example.com"}
+			if tt.shared != "" {
+				service.Annotations[annotationSharedLoadBalancer] = tt.shared
+			}
+			client := &recordingLBClient{attached: tt.attached, address: "203.0.113.1"}
+			if tt.dedicated {
+				client.existing = &lbtypes.Loadbalancer{}
+			}
+			ips := &recordingPublicIPs{}
+			lb := newTestLB(client, ips)
+			name := lb.GetLoadBalancerName(t.Context(), "cluster", service)
+			ips.ip = testPublicIP(lb.publicIPName(name), client.address)
+			status, err := lb.EnsureLoadBalancer(t.Context(), "cluster", service, testNodes("node-a"))
+			if tt.reject {
+				var unsupported *unsupportedServiceError
+				if !errors.As(err, &unsupported) || !strings.Contains(err.Error(), "delete and recreate") {
+					t.Fatalf("expected unsupported switch, got %v", err)
+				}
+				if len(client.ensured) != 0 || client.deletedName != "" || ips.created || ips.deleted {
+					t.Fatal("attempted to modify resources during an unsupported switch")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(client.ensured) != 1 || client.ensured[0].SharedLoadBalancer != tt.shared {
+				t.Fatalf("unexpected reconcile options: %+v", client.ensured)
+			}
+			if tt.shared != "" {
+				if client.waitedName != tt.shared || len(ips.getNames) != 0 || ips.created {
+					t.Fatal("expected readiness on the shared load balancer without allocating an IP")
+				}
+				if !reflect.DeepEqual(status.Ingress, []v1.LoadBalancerIngress{{Hostname: "api.example.com"}}) {
+					t.Errorf("expected hostname only, got %+v", status.Ingress)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateService(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -209,6 +301,26 @@ func TestValidateService(t *testing.T) {
 				}
 			},
 			wantErr: "support IPv4 only",
+		},
+		{
+			name: "TLS hostnames with a wildcard are supported",
+			mutate: func(s *v1.Service) {
+				s.Annotations = map[string]string{annotationTLSHostnames: "app.example.com, *.example.com"}
+			},
+		},
+		{
+			name: "shared TLS wildcard is rejected",
+			mutate: func(s *v1.Service) {
+				s.Annotations = map[string]string{annotationSharedLoadBalancer: "shared", annotationTLSHostnames: "*.example.com"}
+			},
+			wantErr: "does not support wildcard TLS hostnames",
+		},
+		{
+			name: "malformed TLS hostname is rejected",
+			mutate: func(s *v1.Service) {
+				s.Annotations = map[string]string{annotationTLSHostnames: "app.example.com,"}
+			},
+			wantErr: "is not a DNS hostname",
 		},
 		{
 			name: "UDP listener is rejected",
@@ -615,6 +727,7 @@ func ptr[T any](value T) *T { return &value }
 func TestGetLoadBalancerPartialStack(t *testing.T) {
 	for _, tt := range []struct {
 		name         string
+		attached     []string
 		dependents   bool
 		ipErr        error
 		discoveryErr error

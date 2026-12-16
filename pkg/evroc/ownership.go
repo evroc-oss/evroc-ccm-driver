@@ -39,8 +39,10 @@ func (o resourceOwner) check(name string, labels map[string]string) error {
 	return nil
 }
 
-// checkLB reads ownership before a mutation. Unlabeled resources are never adopted.
-func (o resourceOwner) checkLB(ctx context.Context, client *loadbalancer.Client, kind, name string) error {
+// checkLBResource reads the ownership of a load balancer API resource (a load
+// balancer, backend pool, backend service or route) before a mutation.
+// Unlabeled resources are never adopted.
+func (o resourceOwner) checkLBResource(ctx context.Context, client *loadbalancer.Client, kind, name string) error {
 	switch kind {
 	case "loadBalancer":
 		r, err := client.LoadBalancers().Get(ctx, name)
@@ -66,13 +68,22 @@ func (o resourceOwner) checkLB(ctx context.Context, client *loadbalancer.Client,
 			return err
 		}
 		return o.check(name, resourceLabels(r.Metadata.UserLabels))
+	case "tlsRoute":
+		r, err := client.TLSRoutes().Get(ctx, name)
+		if err != nil {
+			return err
+		}
+		return o.check(name, resourceLabels(r.Metadata.UserLabels))
 	default:
 		return fmt.Errorf("unknown load balancer resource kind %q", kind)
 	}
 }
 
-func (o resourceOwner) deleteLB(ctx context.Context, client *loadbalancer.Client, kind, name string) error {
-	if err := o.checkLB(ctx, client, kind, name); err != nil {
+// deleteLBResource deletes a load balancer API resource of the given kind
+// after checking that this CCM owns it. A resource that is already gone is
+// not an error.
+func (o resourceOwner) deleteLBResource(ctx context.Context, client *loadbalancer.Client, kind, name string) error {
+	if err := o.checkLBResource(ctx, client, kind, name); err != nil {
 		if errors.Is(err, evroc.ErrNotFound) {
 			return nil
 		}
@@ -87,6 +98,8 @@ func (o resourceOwner) deleteLB(ctx context.Context, client *loadbalancer.Client
 		return client.BackendServices().Delete(ctx, name)
 	case "l4Route":
 		return client.L4Routes().Delete(ctx, name)
+	case "tlsRoute":
+		return client.TLSRoutes().Delete(ctx, name)
 	default:
 		return fmt.Errorf("unknown load balancer resource kind %q", kind)
 	}

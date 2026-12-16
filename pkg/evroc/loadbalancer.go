@@ -38,6 +38,7 @@ type lbClient interface {
 	Delete(ctx context.Context, lbName string, listenerNames []string) error
 	GetLB(ctx context.Context, name string) (*lbtypes.Loadbalancer, error)
 	HasDependents(ctx context.Context, name string) (bool, error)
+	SharedAttachments(ctx context.Context, lbName string) ([]string, error)
 }
 
 // publicIPService abstracts PublicIP operations for testability.
@@ -99,6 +100,10 @@ func (s *sdkLBClient) HasDependents(ctx context.Context, name string) (bool, err
 	return lbHasDependents(ctx, s.client, name, s.owner)
 }
 
+func (s *sdkLBClient) SharedAttachments(ctx context.Context, lbName string) ([]string, error) {
+	return lbSharedAttachments(ctx, s.client, lbName)
+}
+
 // GetLoadBalancer returns the load balancer status for the given service.
 func (lb *loadBalancer) GetLoadBalancer(ctx context.Context, clusterName string, service *v1.Service) (*v1.LoadBalancerStatus, bool, error) {
 	lbName := lb.GetLoadBalancerName(ctx, clusterName, service)
@@ -115,7 +120,7 @@ func (lb *loadBalancer) GetLoadBalancer(ctx context.Context, clusterName string,
 		return nil, false, fmt.Errorf("failed to get load balancer %q: %w", lbName, err)
 	}
 
-	return toLBStatus(evrocLB), true, nil
+	return toLBStatus(evrocLB, service), true, nil
 }
 
 // GetLoadBalancerName returns the name of the load balancer for the given service.
@@ -151,7 +156,7 @@ func (lb *loadBalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 		return nil, fmt.Errorf("failed to reconcile load balancer: %w", err)
 	}
 
-	return toLBStatus(evrocLB), nil
+	return toLBStatus(evrocLB, service), nil
 }
 
 // UpdateLoadBalancer updates the backends of an existing load balancer.
@@ -203,6 +208,39 @@ func (lb *loadBalancer) EnsureLoadBalancerDeleted(ctx context.Context, clusterNa
 	return nil
 }
 
+// checkAttachment rejects switching a Service between a dedicated and a shared
+// load balancer, or between two shared ones, since that changes its address.
+func (lb *loadBalancer) checkAttachment(ctx context.Context, lbName, shared string) error {
+	unsupported := func(reason string) error {
+		return &unsupportedServiceError{field: fmt.Sprintf("annotation %s", annotationSharedLoadBalancer), reason: reason}
+	}
+	_, err := lb.lb.GetLB(ctx, lbName)
+	switch {
+	case err == nil && shared == "":
+		// A dedicated load balancer that stays dedicated.
+		return nil
+	case err == nil:
+		return unsupported(fmt.Sprintf("switching a Service from its dedicated load balancer to shared load balancer %q is not supported; delete and recreate the Service", shared))
+	case !errors.Is(err, evroc.ErrNotFound):
+		return fmt.Errorf("failed to check existing load balancer: %w", err)
+	}
+	attached, err := lb.lb.SharedAttachments(ctx, lbName)
+	if err != nil {
+		return err
+	}
+	for _, name := range attached {
+		switch {
+		case name == shared:
+			continue
+		case shared == "":
+			return unsupported(fmt.Sprintf("switching a Service from shared load balancer %q to a dedicated load balancer is not supported; delete and recreate the Service", name))
+		default:
+			return unsupported(fmt.Sprintf("switching a Service from shared load balancer %q to shared load balancer %q is not supported; delete and recreate the Service", name, shared))
+		}
+	}
+	return nil
+}
+
 func (lb *loadBalancer) hasManagedDependents(ctx context.Context, name string, service *v1.Service) (bool, error) {
 	if exists, err := lb.lb.HasDependents(ctx, name); err != nil || exists {
 		return exists, err
@@ -225,9 +263,31 @@ func (lb *loadBalancer) hasManagedDependents(ctx context.Context, name string, s
 // ensureLoadBalancer resolves the PublicIP and declaratively reconciles the LB,
 // BackendPool, BackendServices, and L4Routes.
 func (lb *loadBalancer) ensureLoadBalancer(ctx context.Context, lbName string, service *v1.Service, nodes []*v1.Node) (*lbtypes.Loadbalancer, error) {
-	publicIPRef, err := lb.ensurePublicIP(ctx, lbName, service)
-	if err != nil {
+	// A Service on a shared load balancer uses that load balancer's address and
+	// gets no dedicated load balancer or public IP.
+	shared := sharedLoadBalancerName(service)
+	readyName := lbName
+	var publicIPRef string
+	if shared != "" {
+		// The load balancer client only reaches this CCM's project and region,
+		// so a reference elsewhere would silently select a namesake here.
+		if project, region, _, _ := sharedLoadBalancerRef(service); (project != "" && project != lb.config.Context.Project) || (region != "" && region != lb.config.Context.Region) {
+			return nil, &unsupportedServiceError{
+				field:  fmt.Sprintf("annotation %s", annotationSharedLoadBalancer),
+				reason: fmt.Sprintf("the load balancer must be in project %q, region %q", lb.config.Context.Project, lb.config.Context.Region),
+			}
+		}
+		readyName = shared
+	}
+	if err := lb.checkAttachment(ctx, lbName, shared); err != nil {
 		return nil, err
+	}
+	if shared == "" {
+		var err error
+		publicIPRef, err = lb.ensurePublicIP(ctx, lbName, service)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	listeners := make([]listenerInput, 0, len(service.Spec.Ports))
@@ -240,7 +300,7 @@ func (lb *loadBalancer) ensureLoadBalancer(ctx context.Context, lbName string, s
 	}
 
 	hcPort, hcPath := healthCheck(service)
-	_, err = lb.lb.Ensure(ctx, lbEnsureOptions{
+	_, err := lb.lb.Ensure(ctx, lbEnsureOptions{
 		Name:                            lbName,
 		PublicIPRef:                     publicIPRef,
 		Listeners:                       listeners,
@@ -250,6 +310,8 @@ func (lb *loadBalancer) ensureLoadBalancer(ctx context.Context, lbName string, s
 		HealthCheckDisableProxyProtocol: service.Spec.ExternalTrafficPolicy == v1.ServiceExternalTrafficPolicyLocal,
 		HealthCheckPath:                 hcPath,
 		HealthCheckHost:                 service.Annotations[annotationHealthCheckHost],
+		TLSHostnames:                    tlsHostnames(service),
+		SharedLoadBalancer:              shared,
 		BackendStackType:                lb.config.LoadBalancers.StackType,
 		BackendNetwork:                  lb.backendNetwork(),
 	})
@@ -261,12 +323,12 @@ func (lb *loadBalancer) ensureLoadBalancer(ctx context.Context, lbName string, s
 	// precede the Ready condition and therefore contain no frontend address.
 	// Returning that response would make Kubernetes persist an empty Service
 	// status with no subsequent event to trigger another reconciliation.
-	evrocLB, err := lb.lb.WaitForReady(ctx, lbName, loadBalancerWaitTimeout)
+	evrocLB, err := lb.lb.WaitForReady(ctx, readyName, loadBalancerWaitTimeout)
 	if err != nil {
-		return nil, fmt.Errorf("load balancer %q did not become ready: %w", lbName, err)
+		return nil, fmt.Errorf("load balancer %q did not become ready: %w", readyName, err)
 	}
 	if evrocLB == nil {
-		return nil, fmt.Errorf("load balancer %q became ready without a resource", lbName)
+		return nil, fmt.Errorf("load balancer %q became ready without a resource", readyName)
 	}
 
 	lb.logger.Info("load balancer reconciled", "name", lbName)
@@ -407,12 +469,28 @@ func (lb *loadBalancer) nodeVMRefs(nodes []*v1.Node) []string {
 	return refs
 }
 
-// toLBStatus reads the assigned frontend address from the load balancer status.
-func toLBStatus(evrocLB *lbtypes.Loadbalancer) *v1.LoadBalancerStatus {
+// toLBStatus reports the service's ingress once the load balancer has a
+// frontend address. A service on its own load balancer reports that address.
+// A service on a shared load balancer is reached by server name only, so it
+// reports its TLS hostnames instead. This also keeps kube-proxy from routing
+// the shared address straight to one of the services sharing it.
+// Wildcard hostnames are left out, since Kubernetes rejects them in status.
+func toLBStatus(evrocLB *lbtypes.Loadbalancer, service *v1.Service) *v1.LoadBalancerStatus {
 	status := &v1.LoadBalancerStatus{}
-	if evrocLB.Status.Networking != nil && evrocLB.Status.Networking.PublicIPv4Address != nil {
-		if address := *evrocLB.Status.Networking.PublicIPv4Address; address != "" {
-			status.Ingress = []v1.LoadBalancerIngress{{IP: address}}
+	if evrocLB.Status.Networking == nil || evrocLB.Status.Networking.PublicIPv4Address == nil {
+		return status
+	}
+	address := *evrocLB.Status.Networking.PublicIPv4Address
+	if address == "" {
+		return status
+	}
+	if sharedLoadBalancerName(service) == "" {
+		status.Ingress = []v1.LoadBalancerIngress{{IP: address}}
+		return status
+	}
+	for _, hostname := range tlsHostnames(service) {
+		if !strings.HasPrefix(hostname, "*.") {
+			status.Ingress = append(status.Ingress, v1.LoadBalancerIngress{Hostname: hostname})
 		}
 	}
 	return status
