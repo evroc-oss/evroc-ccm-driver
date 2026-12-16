@@ -101,7 +101,7 @@ The CCM needs access to three APIs:
 | API | Used for |
 |-----|----------|
 | compute | node metadata, and the VMs registered as load balancer backends |
-| loadbalancer | load balancers, backend pools, backend services, L4 routes |
+| loadbalancer | load balancers, backend pools, backend services, L4 routes, TLS routes |
 | networking | the public IP fronting each load balancer, and the VPC and subnets when `loadbalancers.backendNetwork` is set |
 
 `kubernetesCCMAgent` grants the permissions the CCM needs across all three

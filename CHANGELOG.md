@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
+### Added
+
+- `ccm.evroc.com/tls-hostnames` annotation: expose a Service through TLS passthrough listeners that route by server name (SNI). Connections for the listed hostnames reach the backend still encrypted; any other server name is rejected by the load balancer. The CCM now also needs permission to manage load balancer TLS routes.
+- `ccm.evroc.com/shared-load-balancer` annotation: attach a Service with `tls-hostnames` to the TLS listeners of an existing load balancer instead of creating one, so several Services share one address and are routed by server name. Shared Services publish their TLS hostnames in ingress status and require explicit names without wildcards.
+
+### Changed
+
+- Use evroc Go SDK v0.13.0 (load balancer API v1alpha2). Backend services now always set `ipProtocolSelection` (IPv4, or IPv6 with `stackType: ipv6-only`), which the API requires. Requires Go 1.26 to build.
+
 ## [0.5.0] - 2026-12-09
 
 ### Changed
@@ -88,7 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Initial version.
 
-[Unreleased]: https://github.com/evroc-oss/evroc-ccm-driver/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/evroc-oss/evroc-ccm-driver/compare/v0.6.0...HEAD
 [0.1.2]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.1.2
 [0.1.3]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.1.3
 [0.2.0]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.2.0
@@ -104,3 +115,4 @@ Initial version.
 [0.4.2]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.4.2
 [0.4.3]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.4.3
 [0.5.0]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.5.0
+[0.6.0]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.6.0

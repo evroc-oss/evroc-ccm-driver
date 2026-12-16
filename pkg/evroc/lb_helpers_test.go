@@ -6,9 +6,12 @@ package evroc
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"slices"
 	"strings"
 	"testing"
 
@@ -56,7 +59,7 @@ func (r *sdkRecorder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.Method == http.MethodDelete {
 		r.deletes[path.Base(req.URL.Path)] = true
 		if r.missingLoadBalancer && strings.Contains(req.URL.Path, "/loadBalancers/") {
-			writeJSON(w, http.StatusNotFound, map[string]any{"reason": "not found"})
+			writeJSON(w, http.StatusNotFound, map[string]any{"reason": evroc.ReasonNotFound})
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -73,6 +76,10 @@ func (r *sdkRecorder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		return
+	}
+	if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/tlsRoutes") {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
 		return
 	}
 	if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/backendServices") {
@@ -103,7 +110,12 @@ func (r *sdkRecorder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case strings.Contains(req.URL.Path, "/l4Routes"):
 		writeJSON(w, successStatus(req.Method), map[string]any{
 			"metadata": map[string]any{"id": name, "userLabels": map[string]string{managedByLabel: "test-project"}},
-			"spec":     map[string]any{"defaultBackendServiceRef": "ref"},
+			"spec":     map[string]any{"backendServiceRef": "ref"},
+		})
+	case strings.Contains(req.URL.Path, "/tlsRoutes"):
+		writeJSON(w, successStatus(req.Method), map[string]any{
+			"metadata": map[string]any{"id": name, "userLabels": map[string]string{managedByLabel: "test-project"}},
+			"spec":     map[string]any{"backendServiceRef": "ref", "hostnames": []string{"app.example.com"}},
 		})
 	case strings.Contains(req.URL.Path, "/loadBalancers"):
 		writeJSON(w, successStatus(req.Method), map[string]any{
@@ -111,7 +123,7 @@ func (r *sdkRecorder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			"spec":     map[string]any{"publicIPRef": "/networking/projects/p/regions/r/publicIPs/ip"},
 		})
 	default:
-		http.NotFound(w, req)
+		writeJSON(w, http.StatusNotFound, map[string]any{"reason": evroc.ReasonNotFound})
 	}
 }
 
@@ -168,6 +180,131 @@ func TestLBEnsureSDKContract(t *testing.T) {
 		},
 		BackendRefs: []string{"/compute/projects/p/regions/r/virtualMachines/node-a"},
 	}
+
+	const base = "/loadbalancer/v1alpha2/projects/test-project/regions/se-sto/"
+	const sharedPath = base + "loadBalancers/shared"
+	sharedOpts := opts
+	sharedOpts.SharedLoadBalancer = "shared"
+	sharedOpts.PublicIPRef = ""
+	sharedOpts.TLSHostnames = []string{"a.example.com", "b.example.com"}
+
+	t.Run("shared TLS lifecycle", func(t *testing.T) {
+		r := &sdkRecorder{
+			lbName: lbName, listener: listener,
+			posts: map[string]map[string]any{}, patches: map[string]map[string]any{}, deletes: map[string]bool{},
+		}
+		const other = "/loadbalancer/projects/test-project/regions/se-sto/tlsRoutes/other-route"
+		shared := map[string]any{
+			"metadata": map[string]any{"id": "shared", "resourceVersion": "42"},
+			"spec": map[string]any{"listeners": []any{
+				map[string]any{"name": "tls", "port": 80, "protocol": "TLS", "routeRefs": []any{other}},
+			}},
+		}
+		// Serve the patched listeners on subsequent reads, including cleanup discovery.
+		client := testSDKLBClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if !strings.HasPrefix(req.URL.Path, base+"loadBalancers") {
+				r.ServeHTTP(w, req)
+				return
+			}
+			r.methods = append(r.methods, req.Method+" "+req.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			switch req.Method + " " + req.URL.Path {
+			case "GET " + base + "loadBalancers":
+				writeJSON(w, http.StatusOK, map[string]any{"items": []any{shared}})
+			case "GET " + base + "loadBalancers/" + lbName:
+				writeJSON(w, http.StatusNotFound, map[string]any{"reason": evroc.ReasonNotFound})
+			case "GET " + sharedPath:
+				writeJSON(w, http.StatusOK, shared)
+			case "PATCH " + sharedPath:
+				var patch map[string]map[string]any
+				if err := json.NewDecoder(req.Body).Decode(&patch); err != nil {
+					t.Fatal(err)
+				}
+				if patch["metadata"]["resourceVersion"] != "42" || len(patch["spec"]) != 1 {
+					t.Fatalf("expected a versioned listener-only patch, got %v", patch)
+				}
+				shared["spec"] = patch["spec"]
+				writeJSON(w, http.StatusOK, shared)
+			default:
+				t.Fatalf("unexpected load balancer request: %s %s", req.Method, req.URL.Path)
+			}
+		}))
+		route := lbRouteName(lbName, listener)
+		checkListener := func(want ...string) {
+			t.Helper()
+			lb, err := client.LoadBalancers().Get(t.Context(), "shared")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lb.Spec.Listeners == nil || len(*lb.Spec.Listeners) != 1 {
+				t.Fatalf("unexpected listeners: %+v", lb.Spec.Listeners)
+			}
+			l := (*lb.Spec.Listeners)[0]
+			if l.Protocol != "TLS" || l.Port != 80 || l.RouteRefs == nil || !slices.Equal(*l.RouteRefs, want) {
+				t.Fatalf("listener = %+v, want TLS port 80 with routes %v", l, want)
+			}
+		}
+		o := sharedOpts
+		lb, err := lbEnsure(t.Context(), client, o)
+		if err != nil || lb.Metadata.Id != "shared" {
+			t.Fatalf("expected shared load balancer, got %v, %v", lb, err)
+		}
+		if got := r.posts[base+"tlsRoutes"]["spec"].(map[string]any); fmt.Sprint(got["hostnames"]) != "[a.example.com b.example.com]" || got["backendServiceRef"] != client.BackendServiceRef(lbBackendServiceName(lbName, listener)) {
+			t.Fatalf("unexpected TLS route: %v", got)
+		}
+		checkListener(other, client.TLSRouteRef(route))
+		attached, err := lbSharedAttachments(t.Context(), client, lbName)
+		if err != nil || !slices.Equal(attached, []string{"shared"}) {
+			t.Fatalf("discovered attachments = %v, %v", attached, err)
+		}
+
+		// Existing resources cause create conflicts. Only the TLS route needs new names.
+		r.conflict = true
+		r.methods = nil
+		o.TLSHostnames = []string{"new.example.com"}
+		if _, err := lbEnsure(t.Context(), client, o); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.patches[base+"tlsRoutes/"+route]["spec"].(map[string]any)["hostnames"]; fmt.Sprint(got) != "[new.example.com]" {
+			t.Fatalf("updated hostnames = %v", got)
+		}
+		if slices.Contains(r.methods, "PATCH "+sharedPath) {
+			t.Error("rewrote shared listener for a hostname-only change")
+		}
+		checkListener(other, client.TLSRouteRef(route))
+
+		r.methods = nil
+		if err := lbCleanup(t.Context(), client, lbName, []string{listener}, o.Owner); err != nil {
+			t.Fatal(err)
+		}
+		checkListener(other)
+		detach := slices.Index(r.methods, "PATCH "+sharedPath)
+		if detach < 0 || slices.Index(r.methods, "DELETE "+base+"tlsRoutes/"+route) <= detach {
+			t.Fatalf("expected detach before TLS route deletion: %v", r.methods)
+		}
+		if !r.deletes[lbPoolName(lbName)] || !r.deletes[lbBackendServiceName(lbName, listener)] {
+			t.Fatalf("missing backend cleanup: %v", r.deletes)
+		}
+	})
+
+	t.Run("missing shared load balancer", func(t *testing.T) {
+		r := &sdkRecorder{posts: map[string]map[string]any{}, patches: map[string]map[string]any{}, deletes: map[string]bool{}}
+		client := testSDKLBClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.Method == http.MethodGet && req.URL.Path == sharedPath {
+				w.Header().Set("Content-Type", "application/json")
+				writeJSON(w, http.StatusNotFound, map[string]any{"reason": evroc.ReasonNotFound})
+				return
+			}
+			r.ServeHTTP(w, req)
+		}))
+		lb, err := lbEnsure(t.Context(), client, sharedOpts)
+		if lb != nil || !errors.Is(err, evroc.ErrNotFound) || !strings.Contains(err.Error(), `shared load balancer "shared"`) {
+			t.Fatalf("expected missing shared load balancer, got %v, %v", lb, err)
+		}
+		if r.posts[base+"loadBalancers"] != nil || len(r.patches) != 0 {
+			t.Fatalf("unexpected fallback or patch: %v", r.methods)
+		}
+	})
 
 	t.Run("health-check PROXY follows policy on create and update", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -227,6 +364,10 @@ func TestLBEnsureSDKContract(t *testing.T) {
 					hc := spec["healthCheck"].(map[string]any)
 					if spec["proxyProtocol"] != true || hc["disableProxyProtocol"] != tc.local {
 						t.Fatalf("local=%v patch=%v: unexpected PROXY settings: %v", tc.local, tc.conflict, spec)
+					}
+					// The API requires ipProtocolSelection on every backend service.
+					if spec["ipProtocolSelection"] != "IPv4" {
+						t.Fatalf("ipProtocolSelection = %v, want IPv4", spec["ipProtocolSelection"])
 					}
 					if tc.local {
 						httpCheck, ok := hc["http"].(map[string]any)
@@ -327,6 +468,83 @@ func TestLBEnsureSDKContract(t *testing.T) {
 			})
 		}
 	}
+
+	// The service's own load balancer: the CCM creates it, so it chooses the
+	// listener protocol. A shared load balancer's listeners are never set by
+	// the CCM, which only adds route references to existing TLS listeners.
+	t.Run("own load balancer with TLS hostnames gets TLS routes and TLS listeners", func(t *testing.T) {
+		recorder := &sdkRecorder{
+			lbName:   lbName,
+			listener: listener,
+			posts:    map[string]map[string]any{},
+			patches:  map[string]map[string]any{},
+			deletes:  map[string]bool{},
+		}
+		o := opts
+		o.TLSHostnames = []string{"app.example.com", "*.example.com"}
+		if _, err := lbEnsure(context.Background(), testSDKLBClient(t, recorder), o); err != nil {
+			t.Fatalf("lbEnsure() error = %v", err)
+		}
+		for requestPath, body := range recorder.posts {
+			spec := body["spec"].(map[string]any)
+			switch {
+			case strings.HasSuffix(requestPath, "/l4Routes"):
+				t.Errorf("created an L4 route for a TLS listener")
+			case strings.HasSuffix(requestPath, "/tlsRoutes"):
+				if got := fmt.Sprint(spec["hostnames"]); got != "[app.example.com *.example.com]" {
+					t.Errorf("TLS route hostnames = %s", got)
+				}
+			case strings.HasSuffix(requestPath, "/loadBalancers"):
+				l := spec["listeners"].([]any)[0].(map[string]any)
+				ref := fmt.Sprint(l["routeRefs"])
+				if l["protocol"] != "TLS" || !strings.Contains(ref, "/tlsRoutes/"+lbRouteName(lbName, listener)) {
+					t.Errorf("listener = %v, want protocol TLS referencing the TLS route", l)
+				}
+			}
+		}
+		if len(recorder.posts) != 4 {
+			t.Errorf("POST count = %d, want pool, service, TLS route and load balancer", len(recorder.posts))
+		}
+	})
+
+	t.Run("own load balancer with TLS hostnames is patched when it already exists", func(t *testing.T) {
+		recorder := &sdkRecorder{
+			conflict: true,
+			lbName:   lbName,
+			listener: listener,
+			patches:  map[string]map[string]any{},
+			deletes:  map[string]bool{},
+		}
+		o := opts
+		o.TLSHostnames = []string{"app.example.com", "*.example.com"}
+		if _, err := lbEnsure(context.Background(), testSDKLBClient(t, recorder), o); err != nil {
+			t.Fatalf("lbEnsure() error = %v", err)
+		}
+		routeName := lbRouteName(lbName, listener)
+
+		route, ok := recorder.patches["/loadbalancer/v1alpha2/projects/test-project/regions/se-sto/tlsRoutes/"+routeName]
+		if !ok {
+			t.Fatalf("TLS route %q was not patched; patches = %v", routeName, recorder.patches)
+		}
+		spec := route["spec"].(map[string]any)
+		if got := fmt.Sprint(spec["hostnames"]); got != "[app.example.com *.example.com]" {
+			t.Errorf("patched TLS route hostnames = %s", got)
+		}
+
+		lb, ok := recorder.patches["/loadbalancer/v1alpha2/projects/test-project/regions/se-sto/loadBalancers/"+lbName]
+		if !ok {
+			t.Fatalf("load balancer was not patched; patches = %v", recorder.patches)
+		}
+		l := lb["spec"].(map[string]any)["listeners"].([]any)[0].(map[string]any)
+		if l["protocol"] != "TLS" || !strings.Contains(fmt.Sprint(l["routeRefs"]), "/tlsRoutes/"+routeName) {
+			t.Errorf("patched listener = %v, want protocol TLS referencing the TLS route", l)
+		}
+
+		// The L4 route of the same name, left from when the port was TCP, is stale.
+		if !slices.Contains(recorder.methods, "DELETE /loadbalancer/v1alpha2/projects/test-project/regions/se-sto/l4Routes/"+routeName) {
+			t.Errorf("stale L4 route %q was not deleted; requests = %v", routeName, recorder.methods)
+		}
+	})
 
 	t.Run("patches graph and removes stale listeners", func(t *testing.T) {
 		recorder := &sdkRecorder{
@@ -438,7 +656,7 @@ func TestLBHasDependents(t *testing.T) {
 					if tt.pool {
 						writeJSON(w, http.StatusOK, map[string]any{"metadata": map[string]any{"id": lbPoolName(lbName), "userLabels": labels}})
 					} else {
-						writeJSON(w, http.StatusNotFound, map[string]any{"reason": "not found"})
+						writeJSON(w, http.StatusNotFound, map[string]any{"reason": evroc.ReasonNotFound})
 					}
 					return
 				}

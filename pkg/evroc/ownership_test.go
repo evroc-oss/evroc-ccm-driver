@@ -32,7 +32,7 @@ func ownershipHandler(t *testing.T, recorder *sdkRecorder, foreignKind, actualOw
 				t.Errorf("unlabelled create: %s", req.URL.Path)
 			}
 		}
-		if req.Method == http.MethodGet && (strings.HasSuffix(req.URL.Path, "/l4Routes") || strings.HasSuffix(req.URL.Path, "/backendServices")) {
+		if req.Method == http.MethodGet && (strings.HasSuffix(req.URL.Path, "/l4Routes") || strings.HasSuffix(req.URL.Path, "/tlsRoutes") || strings.HasSuffix(req.URL.Path, "/backendServices")) {
 			if got := req.URL.Query().Get("labelSelector"); got != "managed-by=cluster-a" {
 				t.Errorf("unscoped discovery: %s", req.URL)
 			}

@@ -1,0 +1,164 @@
+# Example 7: Several Services Behind One Shared Load Balancer
+#
+# The ccm.evroc.com/shared-load-balancer annotation attaches a Service to a
+# load balancer that already exists, instead of creating one for it. Together
+# with ccm.evroc.com/tls-hostnames, several Services share one public address
+# and the load balancer tells them apart by the server name (SNI) the client
+# sends. Each backend still terminates TLS itself.
+#
+# You create and own the shared load balancer and its public IP. For every
+# Service port it must already have a TLS listener on the same port. The CCM
+# only adds and removes TLS routes on that listener: it never creates, deletes
+# or otherwise changes the load balancer or its public IP.
+#
+# Prerequisites (once):
+#   evroc networking publicip create shared-ip
+#   evroc loadbalancer loadbalancer create shared-lb --public-ip-ref shared-ip
+#   evroc loadbalancer loadbalancer addlistener shared-lb \
+#     --listener-name https --listener-port 443 --listener-protocol TLS
+#
+# Creates, per Service:
+#   - 1 TLSRoute attached to the port 443 listener of shared-lb
+#   - 1 BackendService and 1 BackendPool
+#
+# A listener accepts a limited number of routes (32 by default). A Service
+# that does not fit stays pending with an error event.
+#
+# Usage:
+#   kubectl apply -f examples/07-shared-load-balancer.yaml
+#   kubectl get svc tenant-a tenant-b -w        # EXTERNAL-IP shows the TLS hostnames
+#
+#   # Replace <SHARED-IP> with the IPv4 address of shared-ip.
+#   # In DNS, point both hostnames at that address.
+#   curl -sk --resolve a.example.com:443:<SHARED-IP> https://a.example.com/hostname
+#   curl -sk --resolve b.example.com:443:<SHARED-IP> https://b.example.com/hostname
+#
+#   # Any other server name, or none, is rejected by the load balancer:
+#   curl -sk https://<SHARED-IP>/hostname
+#
+# Cleanup (the Services' routes are removed; shared-lb and shared-ip stay):
+#   kubectl delete -f examples/07-shared-load-balancer.yaml
+#   evroc loadbalancer loadbalancer delete shared-lb
+#   evroc networking publicip delete shared-ip
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tenant-a
+  namespace: default
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: tenant-a
+  template:
+    metadata:
+      labels:
+        app: tenant-a
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: registry.k8s.io/e2e-test-images/agnhost:2.53
+          # The agnhost image ships a self-signed certificate and key.
+          args: ["netexec", "--http-port=8080", "--tls-cert-file=/localhost.crt", "--tls-private-key-file=/localhost.key"]
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tenant-a
+  namespace: default
+  annotations:
+    ccm.evroc.com/shared-load-balancer: "shared-lb"
+    ccm.evroc.com/tls-hostnames: "a.example.com"
+spec:
+  type: LoadBalancer
+  selector:
+    app: tenant-a
+  ports:
+    - name: https
+      port: 443
+      targetPort: 8080
+      protocol: TCP
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tenant-b
+  namespace: default
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: tenant-b
+  template:
+    metadata:
+      labels:
+        app: tenant-b
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: registry.k8s.io/e2e-test-images/agnhost:2.53
+          # The agnhost image ships a self-signed certificate and key.
+          args: ["netexec", "--http-port=8080", "--tls-cert-file=/localhost.crt", "--tls-private-key-file=/localhost.key"]
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tenant-b
+  namespace: default
+  annotations:
+    ccm.evroc.com/shared-load-balancer: "shared-lb"
+    ccm.evroc.com/tls-hostnames: "b.example.com"
+spec:
+  type: LoadBalancer
+  selector:
+    app: tenant-b
+  ports:
+    - name: https
+      port: 443
+      targetPort: 8080
+      protocol: TCP

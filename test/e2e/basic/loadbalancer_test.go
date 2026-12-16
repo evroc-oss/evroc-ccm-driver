@@ -5,6 +5,7 @@ package basic
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -290,6 +291,127 @@ func TestLoadBalancerHealthCheckAnnotations(t *testing.T) {
 		resp.Body.Close()
 		return resp.StatusCode == http.StatusOK
 	})
+}
+
+// TestLoadBalancerTLSPassthrough checks the tls-hostnames annotation end to
+// end: a connection naming a listed hostname reaches the backend, which
+// terminates TLS with its own certificate, and any other server name is
+// rejected by the load balancer.
+func TestLoadBalancerTLSPassthrough(t *testing.T) {
+	f := framework.New(t)
+	ctx := context.Background()
+
+	const name = "e2e-lb-tls"
+	labels := map[string]string{"app": name}
+	replicas := int32(1)
+	// agnhost ships a self-signed certificate and key, so the backend
+	// terminates TLS itself.
+	_, err := f.ClientSet.AppsV1().Deployments("default").Create(ctx, &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &replicas,
+			Selector: &metav1.LabelSelector{MatchLabels: labels},
+			Template: v1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{{
+						Name:  "tls",
+						Image: "registry.k8s.io/e2e-test-images/agnhost:2.53",
+						Args: []string{
+							"netexec", "--http-port=8080",
+							"--tls-cert-file=/localhost.crt", "--tls-private-key-file=/localhost.key",
+						},
+						Ports: []v1.ContainerPort{{ContainerPort: 8080}},
+					}},
+				},
+			},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("failed to create deployment %s: %v", name, err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_ = f.ClientSet.AppsV1().Deployments("default").Delete(cleanupCtx, name, metav1.DeleteOptions{})
+	})
+	f.WaitFor(ctx, 3*time.Minute, "deployment "+name+" to become available", func(ctx context.Context) bool {
+		d, err := f.ClientSet.AppsV1().Deployments("default").Get(ctx, name, metav1.GetOptions{})
+		return err == nil && d.Status.ReadyReplicas >= 1
+	})
+
+	createService(ctx, f, &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "default",
+			Annotations: map[string]string{
+				"ccm.evroc.com/tls-hostnames": "app.e2e.test,*.wild.e2e.test",
+			},
+		},
+		Spec: v1.ServiceSpec{
+			Type:     v1.ServiceTypeLoadBalancer,
+			Selector: labels,
+			Ports:    []v1.ServicePort{{Name: "https", Port: 443, TargetPort: intstr.FromInt32(8080)}},
+		},
+	})
+
+	var ingressIP string
+	f.WaitFor(ctx, lbProvisionTimeout, "load balancer to publish an ingress IP", func(ctx context.Context) bool {
+		current, err := f.ClientSet.CoreV1().Services("default").Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return false
+		}
+		for _, ing := range current.Status.LoadBalancer.Ingress {
+			if ing.IP != "" {
+				ingressIP = ing.IP
+				return true
+			}
+		}
+		return false
+	})
+	t.Logf("load balancer ingress IP: %s", ingressIP)
+
+	// handshake completes a TLS handshake naming serverName and returns the
+	// subject of the certificate the peer presented.
+	handshake := func(serverName string) (string, error) {
+		dialer := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: 5 * time.Second},
+			// The backend's certificate is self-signed; the test only checks
+			// which certificate is served, not its trust chain.
+			Config: &tls.Config{ServerName: serverName, InsecureSkipVerify: true}, //nolint:gosec
+		}
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ingressIP, "443"))
+		if err != nil {
+			return "", err
+		}
+		defer conn.Close()
+		certs := conn.(*tls.Conn).ConnectionState().PeerCertificates
+		if len(certs) == 0 {
+			return "", fmt.Errorf("no peer certificate")
+		}
+		return certs[0].Subject.String(), nil
+	}
+
+	var subject string
+	f.WaitFor(ctx, 3*time.Minute, "a listed hostname to reach the backend", func(context.Context) bool {
+		var err error
+		subject, err = handshake("app.e2e.test")
+		return err == nil
+	})
+	t.Logf("backend certificate subject through the load balancer: %s", subject)
+
+	wildcardSubject, err := handshake("api.wild.e2e.test")
+	if err != nil {
+		t.Errorf("a hostname under the wildcard should reach the backend: %v", err)
+	} else if wildcardSubject != subject {
+		t.Errorf("wildcard hostname served certificate %q, want the backend's %q", wildcardSubject, subject)
+	}
+
+	for _, serverName := range []string{"other.e2e.test", "wild.e2e.test"} {
+		if got, err := handshake(serverName); err == nil {
+			t.Errorf("server name %s is not listed but the handshake succeeded (certificate %q)", serverName, got)
+		}
+	}
 }
 
 // TestLoadBalancerDeletionCompletes checks that the CCM finishes its teardown

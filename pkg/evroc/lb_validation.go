@@ -5,6 +5,7 @@ package evroc
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -30,6 +31,17 @@ const (
 
 	// annotationHealthCheckHost overrides the HTTP probe Host header.
 	annotationHealthCheckHost = "ccm.evroc.com/health-check-host"
+
+	// annotationTLSHostnames is a comma-separated list of hostnames. When set,
+	// every port becomes a TLS passthrough listener that only accepts
+	// connections whose server name (SNI) matches one of them.
+	annotationTLSHostnames = "ccm.evroc.com/tls-hostnames"
+
+	// annotationSharedLoadBalancer names an existing load balancer to attach
+	// the service to instead of creating one. The service's TLS routes are
+	// added to that load balancer's TLS listeners, matched by port, so several
+	// services can share one address and be told apart by server name.
+	annotationSharedLoadBalancer = "ccm.evroc.com/shared-load-balancer"
 
 	// lbTypeExternal is a load balancer reachable from outside the VPC through
 	// a public IP. This is the default.
@@ -71,6 +83,12 @@ func validateService(service *v1.Service) error {
 		return err
 	}
 	if err := validateSessionAffinity(service); err != nil {
+		return err
+	}
+	if err := validateTLSHostnames(service); err != nil {
+		return err
+	}
+	if err := validateSharedLoadBalancer(service); err != nil {
 		return err
 	}
 	return validateIPFamilies(service)
@@ -243,4 +261,99 @@ func validateIPFamilies(service *v1.Service) error {
 // connection, so it is never turned on implicitly.
 func wantsProxyProtocol(service *v1.Service) bool {
 	return service.Annotations[annotationProxyProtocol] == "true"
+}
+
+// tlsHostnames returns the hostnames of the TLS hostnames annotation, or nil
+// when the service did not ask for TLS passthrough listeners.
+func tlsHostnames(service *v1.Service) []string {
+	value, ok := service.Annotations[annotationTLSHostnames]
+	if !ok {
+		return nil
+	}
+	var hostnames []string
+	for _, hostname := range strings.Split(value, ",") {
+		hostnames = append(hostnames, strings.TrimSpace(hostname))
+	}
+	return hostnames
+}
+
+// validateTLSHostnames checks the TLS hostnames annotation. Each entry is a
+// DNS name, optionally with a leading "*." wildcard. An empty or malformed
+// list is rejected rather than falling back to TCP listeners, which would
+// accept connections for any server name.
+func validateTLSHostnames(service *v1.Service) error {
+	for _, hostname := range tlsHostnames(service) {
+		if len(validation.IsDNS1123Subdomain(strings.TrimPrefix(hostname, "*."))) > 0 {
+			return &unsupportedServiceError{
+				field:  fmt.Sprintf("annotation %s=%s", annotationTLSHostnames, service.Annotations[annotationTLSHostnames]),
+				reason: fmt.Sprintf("%q is not a DNS hostname with an optional leading *. wildcard", hostname),
+			}
+		}
+	}
+	return nil
+}
+
+// loadBalancerRefRe matches a fully qualified load balancer reference and
+// captures its project, region and name.
+var loadBalancerRefRe = regexp.MustCompile(`^/loadbalancer/projects/([^/]+)/regions/([^/]+)/loadBalancers/([^/]+)$`)
+
+// sharedLoadBalancerRef splits the shared load balancer annotation into the
+// project, region and name it refers to. A bare name has no project or region.
+// ok is false when the value is neither a name nor a fully qualified
+// load balancer reference.
+func sharedLoadBalancerRef(service *v1.Service) (project, region, name string, ok bool) {
+	value := strings.TrimSpace(service.Annotations[annotationSharedLoadBalancer])
+	if strings.HasPrefix(value, "/") {
+		m := loadBalancerRefRe.FindStringSubmatch(value)
+		if m == nil {
+			return "", "", "", false
+		}
+		project, region, name = m[1], m[2], m[3]
+	} else {
+		name = value
+	}
+	return project, region, name, len(validation.IsDNS1123Label(name)) == 0
+}
+
+// sharedLoadBalancerName returns the name of the load balancer named by the
+// shared load balancer annotation, or "" when the service gets a load
+// balancer of its own.
+func sharedLoadBalancerName(service *v1.Service) string {
+	if _, ok := service.Annotations[annotationSharedLoadBalancer]; !ok {
+		return ""
+	}
+	_, _, name, _ := sharedLoadBalancerRef(service)
+	return name
+}
+
+// validateSharedLoadBalancer checks the shared load balancer annotation. A
+// shared listener can only tell services apart by server name, so the service
+// must be exposed through TLS hostnames, and the address is the shared load
+// balancer's, so a public IP cannot be chosen.
+func validateSharedLoadBalancer(service *v1.Service) error {
+	value, ok := service.Annotations[annotationSharedLoadBalancer]
+	if !ok {
+		return nil
+	}
+	field := fmt.Sprintf("annotation %s=%s", annotationSharedLoadBalancer, value)
+	if _, _, _, ok := sharedLoadBalancerRef(service); !ok {
+		return &unsupportedServiceError{
+			field:  field,
+			reason: "must be a load balancer name or a reference of the form /loadbalancer/projects/<project>/regions/<region>/loadBalancers/<name>",
+		}
+	}
+	hostnames := tlsHostnames(service)
+	if len(hostnames) == 0 {
+		return &unsupportedServiceError{field: field, reason: "requires " + annotationTLSHostnames}
+	}
+	// Kubernetes requires concrete hostnames in Service ingress status.
+	for _, hostname := range hostnames {
+		if strings.HasPrefix(hostname, "*.") {
+			return &unsupportedServiceError{field: field, reason: "does not support wildcard TLS hostnames"}
+		}
+	}
+	if _, ok := service.Annotations[annotationPublicIPRef]; ok {
+		return &unsupportedServiceError{field: field, reason: "cannot be combined with " + annotationPublicIPRef}
+	}
+	return nil
 }
