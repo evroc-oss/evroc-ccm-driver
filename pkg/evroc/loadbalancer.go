@@ -51,18 +51,20 @@ type publicIPService interface {
 
 // loadBalancer implements cloudprovider.LoadBalancer.
 type loadBalancer struct {
-	lb     lbClient
-	ips    publicIPService
-	config *ccmconfig.Config
-	logger *slog.Logger
+	lb      lbClient
+	ips     publicIPService
+	subnets subnetService
+	config  *ccmconfig.Config
+	logger  *slog.Logger
 }
 
 func newLoadBalancer(lbCl *loadbalancer.Client, netCl *evroc.Client, cfg *ccmconfig.Config, logger *slog.Logger) *loadBalancer {
 	return &loadBalancer{
-		lb:     &sdkLBClient{client: lbCl, owner: resourceOwner(cfg.CCMIdentifier())},
-		ips:    netCl.Networking().PublicIPs(),
-		config: cfg,
-		logger: logger.With("subsystem", "loadbalancer"),
+		lb:      &sdkLBClient{client: lbCl, owner: resourceOwner(cfg.CCMIdentifier())},
+		ips:     netCl.Networking().PublicIPs(),
+		subnets: netCl.Networking().Subnets(),
+		config:  cfg,
+		logger:  logger.With("subsystem", "loadbalancer"),
 	}
 }
 
@@ -78,7 +80,17 @@ func (s *sdkLBClient) Ensure(ctx context.Context, opts lbEnsureOptions) (*lbtype
 }
 
 func (s *sdkLBClient) WaitForReady(ctx context.Context, name string, timeout time.Duration) (*lbtypes.Loadbalancer, error) {
-	return s.client.LoadBalancers().WaitForReady(ctx, name, timeout)
+	ready, err := s.client.LoadBalancers().WaitForReady(ctx, name, timeout)
+	if err == nil {
+		return ready, nil
+	}
+	// The waiter only reports that it timed out.
+	if current, getErr := s.client.LoadBalancers().Get(ctx, name); getErr != nil {
+		return nil, fmt.Errorf("%w: %w", err, getErr)
+	} else if reason := lbNotReadyReason(current); reason != "" {
+		return nil, fmt.Errorf("%w: %s", err, reason)
+	}
+	return nil, err
 }
 
 func (s *sdkLBClient) Delete(ctx context.Context, lbName string, listenerNames []string) error {
@@ -111,7 +123,7 @@ func (lb *loadBalancer) GetLoadBalancer(ctx context.Context, clusterName string,
 
 	evrocLB, err := lb.lb.GetLB(ctx, lbName)
 	if err != nil {
-		if errors.Is(err, evroc.ErrNotFound) {
+		if isNotFound(err) {
 			// The service controller skips cleanup and removes its finalizer when
 			// exists is false. A missing frontend must not hide a partial stack.
 			exists, err := lb.hasManagedDependents(ctx, lbName, service)
@@ -120,7 +132,7 @@ func (lb *loadBalancer) GetLoadBalancer(ctx context.Context, clusterName string,
 		return nil, false, fmt.Errorf("failed to get load balancer %q: %w", lbName, err)
 	}
 
-	return toLBStatus(evrocLB, service), true, nil
+	return toLBStatus(evrocLB, service, lb.frontendIPv6(service)), true, nil
 }
 
 // GetLoadBalancerName returns the name of the load balancer for the given service.
@@ -141,14 +153,9 @@ func (lb *loadBalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 	lbName := lb.GetLoadBalancerName(ctx, clusterName, service)
 	lb.logger.Info("ensuring load balancer", "name", lbName, "service", service.Name, "nodes", len(nodes))
 
-	if err := validateService(service); err != nil {
+	if err := validateService(service, lb.config.LoadBalancers.StackType); err != nil {
 		lb.logger.Error("service is not supported", "name", lbName, "service", service.Name, "err", err)
 		return nil, err
-	}
-
-	_, err := lb.lb.GetLB(ctx, lbName)
-	if err != nil && !errors.Is(err, evroc.ErrNotFound) {
-		return nil, fmt.Errorf("failed to check existing load balancer: %w", err)
 	}
 
 	evrocLB, err := lb.ensureLoadBalancer(ctx, lbName, service, nodes)
@@ -156,7 +163,7 @@ func (lb *loadBalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 		return nil, fmt.Errorf("failed to reconcile load balancer: %w", err)
 	}
 
-	return toLBStatus(evrocLB, service), nil
+	return toLBStatus(evrocLB, service, lb.frontendIPv6(service)), nil
 }
 
 // UpdateLoadBalancer updates the backends of an existing load balancer.
@@ -164,7 +171,7 @@ func (lb *loadBalancer) UpdateLoadBalancer(ctx context.Context, clusterName stri
 	lbName := lb.GetLoadBalancerName(ctx, clusterName, service)
 	lb.logger.Info("updating load balancer", "name", lbName, "nodes", len(nodes))
 
-	if err := validateService(service); err != nil {
+	if err := validateService(service, lb.config.LoadBalancers.StackType); err != nil {
 		return err
 	}
 
@@ -192,7 +199,7 @@ func (lb *loadBalancer) EnsureLoadBalancerDeleted(ctx context.Context, clusterNa
 	ipName := lb.publicIPName(lbName)
 	if retainsManagedIP(service, ipName) {
 		lb.logger.Info("keeping managed public IP claimed by annotation", "name", ipName)
-	} else if err := lb.deleteManagedIP(ctx, ipName); err != nil && !errors.Is(err, evroc.ErrNotFound) {
+	} else if err := lb.deleteManagedIP(ctx, ipName); err != nil && !isNotFound(err) {
 		return fmt.Errorf("failed to delete public IP %q: %w", ipName, err)
 	}
 
@@ -210,19 +217,15 @@ func (lb *loadBalancer) EnsureLoadBalancerDeleted(ctx context.Context, clusterNa
 
 // checkAttachment rejects switching a Service between a dedicated and a shared
 // load balancer, or between two shared ones, since that changes its address.
-func (lb *loadBalancer) checkAttachment(ctx context.Context, lbName, shared string) error {
+func (lb *loadBalancer) checkAttachment(ctx context.Context, lbName, shared string, dedicated bool) error {
 	unsupported := func(reason string) error {
 		return &unsupportedServiceError{field: fmt.Sprintf("annotation %s", annotationSharedLoadBalancer), reason: reason}
 	}
-	_, err := lb.lb.GetLB(ctx, lbName)
-	switch {
-	case err == nil && shared == "":
-		// A dedicated load balancer that stays dedicated.
-		return nil
-	case err == nil:
+	if dedicated {
+		if shared == "" {
+			return nil
+		}
 		return unsupported(fmt.Sprintf("switching a Service from its dedicated load balancer to shared load balancer %q is not supported; delete and recreate the Service", shared))
-	case !errors.Is(err, evroc.ErrNotFound):
-		return fmt.Errorf("failed to check existing load balancer: %w", err)
 	}
 	attached, err := lb.lb.SharedAttachments(ctx, lbName)
 	if err != nil {
@@ -251,7 +254,7 @@ func (lb *loadBalancer) hasManagedDependents(ctx context.Context, name string, s
 		return false, nil
 	}
 	ip, err := lb.ips.Get(ctx, ipName)
-	if errors.Is(err, evroc.ErrNotFound) {
+	if isNotFound(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -260,8 +263,6 @@ func (lb *loadBalancer) hasManagedDependents(ctx context.Context, name string, s
 	return true, lb.checkManagedIP(ip)
 }
 
-// ensureLoadBalancer resolves the PublicIP and declaratively reconciles the LB,
-// BackendPool, BackendServices, and L4Routes.
 func (lb *loadBalancer) ensureLoadBalancer(ctx context.Context, lbName string, service *v1.Service, nodes []*v1.Node) (*lbtypes.Loadbalancer, error) {
 	// A Service on a shared load balancer uses that load balancer's address and
 	// gets no dedicated load balancer or public IP.
@@ -279,13 +280,49 @@ func (lb *loadBalancer) ensureLoadBalancer(ctx context.Context, lbName string, s
 		}
 		readyName = shared
 	}
-	if err := lb.checkAttachment(ctx, lbName, shared); err != nil {
+	existing, err := lb.lb.GetLB(ctx, lbName)
+	if isNotFound(err) {
+		existing = nil
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to check existing load balancer: %w", err)
+	}
+	if err := lb.checkAttachment(ctx, lbName, shared, existing != nil); err != nil {
 		return nil, err
 	}
+	internal := wantsInternal(service)
 	if shared == "" {
-		var err error
-		publicIPRef, err = lb.ensurePublicIP(ctx, lbName, service)
-		if err != nil {
+		if internal && lb.config.LoadBalancers.BackendNetwork == nil {
+			return nil, &unsupportedServiceError{
+				field: fmt.Sprintf("annotation %s=%s", annotationLBType, lbTypeInternal),
+				reason: "an internal load balancer takes its private addresses from the configured network, " +
+					"so loadbalancers.backendNetwork must be set in the CCM configuration",
+			}
+		}
+
+		// Check immutable fields before allocating a public IP or updating backends.
+		if existing != nil {
+			if err := lbCheckScheme(lbName, existing, internal); err != nil {
+				return nil, err
+			}
+			network := lb.backendNetwork()
+			if internal {
+				if err := lbCheckNetworks(lbName, existing, network, lb.frontendNetwork()); err != nil {
+					return nil, err
+				}
+			} else if drift := lbNetworkDrift(existing, network, nil); len(drift) > 0 {
+				// Blocking updates here would leave stale nodes in the backend pool.
+				lb.logger.Warn("load balancer network differs from loadbalancers.backendNetwork and cannot be changed",
+					"name", lbName, "differs", drift)
+			}
+		}
+
+		if internal {
+			if existing == nil {
+				if err := lb.preflightInternal(ctx, lb.frontendIPv6(service)); err != nil {
+					return nil, err
+				}
+			}
+		} else if publicIPRef, err = lb.ensurePublicIP(ctx, lbName, service); err != nil {
 			return nil, err
 		}
 	}
@@ -300,7 +337,7 @@ func (lb *loadBalancer) ensureLoadBalancer(ctx context.Context, lbName string, s
 	}
 
 	hcPort, hcPath := healthCheck(service)
-	_, err := lb.lb.Ensure(ctx, lbEnsureOptions{
+	_, err = lb.lb.Ensure(ctx, lbEnsureOptions{
 		Name:                            lbName,
 		PublicIPRef:                     publicIPRef,
 		Listeners:                       listeners,
@@ -314,21 +351,26 @@ func (lb *loadBalancer) ensureLoadBalancer(ctx context.Context, lbName string, s
 		SharedLoadBalancer:              shared,
 		BackendStackType:                lb.config.LoadBalancers.StackType,
 		BackendNetwork:                  lb.backendNetwork(),
+		FrontendNetwork:                 lb.frontendNetwork(),
+		Internal:                        internal,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	// Load balancer creation is asynchronous. The create/patch response can
-	// precede the Ready condition and therefore contain no frontend address.
-	// Returning that response would make Kubernetes persist an empty Service
-	// status with no subsequent event to trigger another reconciliation.
+	// Kubernetes may persist an empty status if we return before the address is ready.
 	evrocLB, err := lb.lb.WaitForReady(ctx, readyName, loadBalancerWaitTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("load balancer %q did not become ready: %w", readyName, err)
 	}
 	if evrocLB == nil {
 		return nil, fmt.Errorf("load balancer %q became ready without a resource", readyName)
+	}
+	// Ready can precede address assignment in some zones.
+	if internal {
+		if err := lb.checkInternalAddresses(lbName, evrocLB, lb.frontendIPv6(service)); err != nil {
+			return nil, err
+		}
 	}
 
 	lb.logger.Info("load balancer reconciled", "name", lbName)
@@ -379,7 +421,7 @@ func (lb *loadBalancer) ensurePublicIP(ctx context.Context, lbName string, servi
 			return "", err
 		}
 		lb.logger.Info("reusing public IP from an earlier attempt", "name", ipName)
-	} else if errors.Is(err, evroc.ErrNotFound) {
+	} else if isNotFound(err) {
 		lb.logger.Info("allocating public IP", "name", ipName)
 
 		// The SDK builder supplies the request's required API metadata.
@@ -433,29 +475,30 @@ func serviceListenerNames(service *v1.Service) []string {
 	return names
 }
 
-// backendNetwork builds the load balancer API's backend network from the
-// configured zone/subnet pairs. Only explicitly configured zones are sent. It
-// returns nil when no network is configured, allowing the platform to apply
-// its default behavior.
+func (lb *loadBalancer) frontendNetwork() *lbtypes.LoadbalancerSpecFrontendNetwork {
+	front := lb.config.LoadBalancers.FrontendNetwork
+	if front == nil {
+		return lbFrontendNetwork(lb.backendNetwork())
+	}
+	refs := make(map[string]string, len(front))
+	for zone, id := range front {
+		refs[zone] = lb.config.SubnetRef(id)
+	}
+	return lbFrontendNetwork(lbBackendNetwork(lb.config.VPCRef(), refs))
+}
+
+// A nil network lets the platform choose the backend subnets.
 func (lb *loadBalancer) backendNetwork() *lbtypes.LoadbalancerSpecBackendNetwork {
 	configured := lb.config.LoadBalancers.BackendNetwork
 	if configured == nil {
 		return nil
 	}
 
-	network := &lbtypes.LoadbalancerSpecBackendNetwork{
-		VpcRef: lb.config.VPCRef(),
-	}
+	subnets := make(map[string]string, len(configured.Subnets))
 	for _, subnet := range configured.Subnets {
-		network.Subnets = append(network.Subnets, struct {
-			SubnetRef string                                            `json:"subnetRef"`
-			Zone      lbtypes.LoadbalancerSpecBackendNetworkSubnetsZone `json:"zone"`
-		}{
-			SubnetRef: lb.config.SubnetRef(subnet.SubnetID),
-			Zone:      lbtypes.LoadbalancerSpecBackendNetworkSubnetsZone(subnet.Zone),
-		})
+		subnets[subnet.Zone] = lb.config.SubnetRef(subnet.SubnetID)
 	}
-	return network
+	return lbBackendNetwork(lb.config.VPCRef(), subnets)
 }
 
 // nodeVMRefs converts Kubernetes nodes to fully-qualified VM refs.
@@ -475,8 +518,12 @@ func (lb *loadBalancer) nodeVMRefs(nodes []*v1.Node) []string {
 // reports its TLS hostnames instead. This also keeps kube-proxy from routing
 // the shared address straight to one of the services sharing it.
 // Wildcard hostnames are left out, since Kubernetes rejects them in status.
-func toLBStatus(evrocLB *lbtypes.Loadbalancer, service *v1.Service) *v1.LoadBalancerStatus {
+func toLBStatus(evrocLB *lbtypes.Loadbalancer, service *v1.Service, ipv6Only bool) *v1.LoadBalancerStatus {
 	status := &v1.LoadBalancerStatus{}
+	if lbIsInternal(evrocLB) {
+		status.Ingress = internalIngress(evrocLB, ipv6Only)
+		return status
+	}
 	if evrocLB.Status.Networking == nil || evrocLB.Status.Networking.PublicIPv4Address == nil {
 		return status
 	}
@@ -496,10 +543,7 @@ func toLBStatus(evrocLB *lbtypes.Loadbalancer, service *v1.Service) *v1.LoadBala
 	return status
 }
 
-// newPublicIPRequest is the single allocation boundary for load balancer
-// frontend addresses. PublicIP only supports IPv4 today. When the API and SDK
-// expose an address-family selector, apply the Service's requested family here
-// rather than coupling it to the backend stack type.
+// Public IPs are IPv4 even when the nodes only have IPv6 addresses.
 func newPublicIPRequest(name string, owner resourceOwner) *networkingtypes.PublicIPRequest {
 	return networking.NewPublicIPBuilder(name).WithLabels(owner.labels()).Build()
 }

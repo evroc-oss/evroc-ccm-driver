@@ -6,6 +6,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"regexp"
@@ -28,8 +29,7 @@ const (
 	// balancer reaches them over IPv4.
 	StackTypeDualStack = "dual-stack"
 
-	// StackTypeIPv6Only means nodes have only IPv6 addresses, so the load balancer
-	// must reach backends over IPv6. The load balancer frontend is always IPv4.
+	// StackTypeIPv6Only uses IPv6 for nodes and internal load balancers.
 	StackTypeIPv6Only = "ipv6-only"
 )
 
@@ -115,9 +115,11 @@ type LoadBalancerConfig struct {
 	// backendNetwork is omitted and the platform applies its defaults.
 	BackendNetwork *LoadBalancerBackendNetworkConfig `json:"backendNetwork,omitempty" yaml:"backendNetwork,omitempty"`
 
-	// StackType is the IP stack type for the cluster network. When "ipv6-only",
-	// load balancers reach backends over IPv6. The load balancer frontend is
-	// always IPv4. Defaults to "ipv4-only".
+	// FrontendNetwork maps each backend zone to a subnet in the same VPC.
+	// Internal load balancers use the backend subnets when this map is nil.
+	FrontendNetwork map[string]string `json:"frontendNetwork,omitempty" yaml:"frontendNetwork,omitempty"`
+
+	// StackType defaults to "ipv4-only". Dual-stack nodes receive traffic over IPv4.
 	StackType string `json:"stackType,omitempty" yaml:"stackType,omitempty"`
 }
 
@@ -264,6 +266,18 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if front := c.LoadBalancers.FrontendNetwork; front != nil {
+		back := c.LoadBalancers.BackendNetwork
+		if back == nil || len(front) != len(back.Subnets) {
+			return fmt.Errorf("loadbalancers.frontendNetwork must cover the backendNetwork zones")
+		}
+		for _, s := range back.Subnets {
+			id := front[s.Zone]
+			if id == "" || (!isValidIdentifier(id) && !isResourceRef(id)) {
+				return fmt.Errorf("loadbalancers.frontendNetwork requires a subnet ID or ref for zone %q", s.Zone)
+			}
+		}
+	}
 	switch c.LoadBalancers.StackType {
 	case StackTypeIPv4Only, StackTypeDualStack, StackTypeIPv6Only:
 	default:
@@ -303,6 +317,7 @@ func (c *Config) qualify(collection, id string) string {
 // clone returns a copy that does not share mutable fields with c.
 func (c *Config) clone() Config {
 	cloned := *c
+	cloned.LoadBalancers.FrontendNetwork = maps.Clone(c.LoadBalancers.FrontendNetwork)
 	cloned.Auth.Scopes = slices.Clone(c.Auth.Scopes)
 	if c.LoadBalancers.BackendNetwork != nil {
 		backendNetwork := *c.LoadBalancers.BackendNetwork

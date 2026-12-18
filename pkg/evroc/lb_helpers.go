@@ -86,15 +86,82 @@ type lbEnsureOptions struct {
 	// to its TLS listeners instead. Requires TLSHostnames.
 	SharedLoadBalancer string
 
-	// BackendStackType is the cluster's IP stack. When "ipv6-only" the backend
-	// services select IPv6 so the load balancer can reach backends that have no
-	// IPv4 address. This is deliberately separate from the frontend address
-	// family, which is determined by the Service and PublicIP capabilities.
+	// BackendStackType controls how the load balancer connects to nodes.
 	BackendStackType string
 
 	// BackendNetwork pins the load balancer to the explicitly configured VPC
 	// and zone/subnet pairs. When nil the platform applies its defaults.
 	BackendNetwork *lbtypes.LoadbalancerSpecBackendNetwork
+
+	FrontendNetwork *lbtypes.LoadbalancerSpecFrontendNetwork
+	Internal        bool
+}
+
+// lbIsInternal treats an omitted scheme as external.
+func lbIsInternal(lb *lbtypes.Loadbalancer) bool {
+	return lb != nil && lb.Spec.Scheme != nil && *lb.Spec.Scheme == lbtypes.Internal
+}
+
+// lbNotReadyReason describes the Ready condition, or returns "" without one.
+func lbNotReadyReason(lb *lbtypes.Loadbalancer) string {
+	if lb.Status.Conditions == nil {
+		return ""
+	}
+	for _, c := range *lb.Status.Conditions {
+		if c.Type == "Ready" {
+			return fmt.Sprintf("%s (%s)", c.Message, c.Reason)
+		}
+	}
+	return ""
+}
+
+func lbSchemeName(internal bool) string {
+	if internal {
+		return "Internal"
+	}
+	return "External"
+}
+
+func lbCheckScheme(name string, existing *lbtypes.Loadbalancer, wantInternal bool) error {
+	if lbIsInternal(existing) == wantInternal {
+		return nil
+	}
+	return fmt.Errorf("load balancer %q is %s but the Service asks for %s; the scheme of a load balancer cannot change, "+
+		"so delete the Service and create it again",
+		name, lbSchemeName(!wantInternal), lbSchemeName(wantInternal))
+}
+
+// The SDK sorts subnets by zone so requests are deterministic.
+func lbBackendNetwork(vpcRef string, subnetRefsByZone map[string]string) *lbtypes.LoadbalancerSpecBackendNetwork {
+	return loadbalancer.NewLoadBalancerBuilder("").WithBackendNetwork(vpcRef, subnetRefsByZone).Build().Spec.BackendNetwork
+}
+
+func lbFrontendNetwork(backend *lbtypes.LoadbalancerSpecBackendNetwork) *lbtypes.LoadbalancerSpecFrontendNetwork {
+	if backend == nil {
+		return nil
+	}
+	return &lbtypes.LoadbalancerSpecFrontendNetwork{
+		VpcRef:  backend.VpcRef,
+		Subnets: slices.Clone(backend.Subnets),
+	}
+}
+
+// lbCheckExisting verifies ownership and immutable fields after a create conflict.
+func lbCheckExisting(ctx context.Context, client *loadbalancer.Client, owner resourceOwner, name string, opts lbEnsureOptions) error {
+	existing, err := client.LoadBalancers().Get(ctx, name)
+	if err != nil {
+		return err
+	}
+	if err := owner.check(name, resourceLabels(existing.Metadata.UserLabels)); err != nil {
+		return err
+	}
+	if err := lbCheckScheme(name, existing, opts.Internal); err != nil {
+		return err
+	}
+	if opts.Internal {
+		return lbCheckNetworks(name, existing, opts.BackendNetwork, opts.FrontendNetwork)
+	}
+	return nil
 }
 
 func lbEnsure(ctx context.Context, client *loadbalancer.Client, opts lbEnsureOptions) (*lbtypes.Loadbalancer, error) {
@@ -125,8 +192,6 @@ func lbEnsure(ctx context.Context, client *loadbalancer.Client, opts lbEnsureOpt
 	sharedRouteRefs := map[int32]string{}
 	for _, l := range opts.Listeners {
 		svcName := lbBackendServiceName(resourceBaseName, l.Name)
-		// Only ipv6-only clusters need IPv6: on dual-stack the backends still
-		// have IPv4 addresses.
 		ipProtocol := lbtypes.IPv4
 		if opts.BackendStackType == ccmconfig.StackTypeIPv6Only {
 			ipProtocol = lbtypes.IPv6
@@ -262,30 +327,37 @@ func lbEnsure(ctx context.Context, client *loadbalancer.Client, opts lbEnsureOpt
 func lbEnsureOwned(ctx context.Context, client *loadbalancer.Client, opts lbEnsureOptions, lbListeners []lbtypes.LoadbalancerSpecListenersItem) (*lbtypes.Loadbalancer, error) {
 	lbName := opts.Name
 	builder := loadbalancer.NewLoadBalancerBuilder(lbName).
-		WithLabels(opts.Owner.labels()).
-		WithPublicIPRef(opts.PublicIPRef)
+		WithLabels(opts.Owner.labels())
+	if !opts.Internal {
+		builder = builder.WithPublicIPRef(opts.PublicIPRef)
+	}
 	for _, l := range lbListeners {
 		builder = builder.WithListener(l)
 	}
 
-	// The builder has no backend network setter, so it is applied to the built
-	// request directly.
 	lbReq := builder.Build()
 	if opts.BackendNetwork != nil {
 		lbReq.Spec.BackendNetwork = opts.BackendNetwork
 	}
+	if opts.Internal {
+		scheme := lbtypes.Internal
+		lbReq.Spec.Scheme = &scheme
+		if opts.FrontendNetwork == nil {
+			opts.FrontendNetwork = lbFrontendNetwork(opts.BackendNetwork)
+		}
+		lbReq.Spec.FrontendNetwork = opts.FrontendNetwork
+	}
 	created, err := client.LoadBalancers().Create(ctx, lbReq)
 	if errors.Is(err, evroc.ErrConflict) {
-		if err := opts.Owner.checkLBResource(ctx, client, "loadBalancer", lbName); err != nil {
+		if err := lbCheckExisting(ctx, client, opts.Owner, lbName, opts); err != nil {
 			return nil, err
 		}
-		// backendNetwork is immutable and may only be set by the create above.
-		created, err = client.LoadBalancers().Patch(ctx, lbName, map[string]any{
-			"spec": map[string]any{
-				"listeners":   lbListeners,
-				"publicIPRef": opts.PublicIPRef,
-			},
-		})
+		// The API only accepts scheme and networks on creation.
+		spec := map[string]any{"listeners": lbListeners}
+		if !opts.Internal {
+			spec["publicIPRef"] = opts.PublicIPRef
+		}
+		created, err = client.LoadBalancers().Patch(ctx, lbName, map[string]any{"spec": spec})
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to reconcile load balancer: %w", err)
@@ -480,7 +552,7 @@ func lbDeleteStalePortResources(ctx context.Context, client *loadbalancer.Client
 		for _, route := range routes.Items {
 			name := route.Metadata.Id
 			if isOwnedListenerResource(name, resourceBaseName, "-route") && !desiredL4Routes[name] {
-				if err := owner.deleteLBResource(ctx, client, "l4Route", name); err != nil && !errors.Is(err, evroc.ErrNotFound) {
+				if err := owner.deleteLBResource(ctx, client, "l4Route", name); err != nil && !isNotFound(err) {
 					errs = append(errs, fmt.Errorf("failed to delete stale L4 route %q: %w", name, err))
 				}
 			}
@@ -494,7 +566,7 @@ func lbDeleteStalePortResources(ctx context.Context, client *loadbalancer.Client
 		for _, route := range tlsRoutes.Items {
 			name := route.Metadata.Id
 			if isOwnedListenerResource(name, resourceBaseName, "-route") && !desiredTLSRoutes[name] {
-				if err := owner.deleteLBResource(ctx, client, "tlsRoute", name); err != nil && !errors.Is(err, evroc.ErrNotFound) {
+				if err := owner.deleteLBResource(ctx, client, "tlsRoute", name); err != nil && !isNotFound(err) {
 					errs = append(errs, fmt.Errorf("failed to delete stale TLS route %q: %w", name, err))
 				}
 			}
@@ -508,7 +580,7 @@ func lbDeleteStalePortResources(ctx context.Context, client *loadbalancer.Client
 		for _, service := range services.Items {
 			name := service.Metadata.Id
 			if isOwnedListenerResource(name, resourceBaseName, "-svc") && !desiredServices[name] {
-				if err := owner.deleteLBResource(ctx, client, "backendService", name); err != nil && !errors.Is(err, evroc.ErrNotFound) {
+				if err := owner.deleteLBResource(ctx, client, "backendService", name); err != nil && !isNotFound(err) {
 					errs = append(errs, fmt.Errorf("failed to delete stale backend service %q: %w", name, err))
 				}
 			}
@@ -526,7 +598,7 @@ func isOwnedListenerResource(name, lbName, suffix string) bool {
 func lbHasDependents(ctx context.Context, client *loadbalancer.Client, name string, owner resourceOwner) (bool, error) {
 	if pool, err := client.BackendPools().Get(ctx, lbPoolName(name)); err == nil {
 		return true, owner.check(pool.Metadata.Id, resourceLabels(pool.Metadata.UserLabels))
-	} else if !errors.Is(err, evroc.ErrNotFound) {
+	} else if !isNotFound(err) {
 		return false, fmt.Errorf("failed to check backend pool: %w", err)
 	}
 	routes, err := client.L4Routes().List(ctx, owner)
@@ -585,7 +657,7 @@ func lbCleanup(ctx context.Context, client *loadbalancer.Client, lbName string, 
 		}
 	}
 	deleteResource := func(what string, err error) {
-		if !errors.Is(err, evroc.ErrNotFound) {
+		if !isNotFound(err) {
 			recordError("delete "+what, err)
 		}
 	}

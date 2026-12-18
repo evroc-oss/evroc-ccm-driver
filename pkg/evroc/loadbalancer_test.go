@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"reflect"
 	"regexp"
 	"strings"
@@ -40,6 +41,7 @@ type recordingLBClient struct {
 	attached     []string
 	dependents   bool
 	discoveryErr error
+	waitResult   *lbtypes.Loadbalancer
 }
 
 func (c *recordingLBClient) HasDependents(context.Context, string) (bool, error) {
@@ -55,10 +57,11 @@ func (c *recordingLBClient) Ensure(_ context.Context, opts lbEnsureOptions) (*lb
 	if c.ensureErr != nil {
 		return nil, c.ensureErr
 	}
-	return &lbtypes.Loadbalancer{
-		Metadata: lbtypes.RegionalMetadataResponse{Id: opts.Name},
-		Spec:     lbtypes.LoadbalancerSpec{PublicIPRef: opts.PublicIPRef},
-	}, nil
+	created := &lbtypes.Loadbalancer{Metadata: lbtypes.RegionalMetadataResponse{Id: opts.Name}}
+	if opts.PublicIPRef != "" {
+		created.Spec.PublicIPRef = &opts.PublicIPRef
+	}
+	return created, nil
 }
 
 func (c *recordingLBClient) WaitForReady(_ context.Context, name string, timeout time.Duration) (*lbtypes.Loadbalancer, error) {
@@ -66,6 +69,9 @@ func (c *recordingLBClient) WaitForReady(_ context.Context, name string, timeout
 	c.waitTimeout = timeout
 	if c.waitErr != nil {
 		return nil, c.waitErr
+	}
+	if c.waitResult != nil {
+		return c.waitResult, nil
 	}
 	result := &lbtypes.Loadbalancer{Metadata: lbtypes.RegionalMetadataResponse{Id: name}}
 	if c.address != "" {
@@ -217,7 +223,7 @@ func TestToLBStatus(t *testing.T) {
 			}
 			lb := &lbtypes.Loadbalancer{}
 			lb.Status.Networking = &lbtypes.LoadbalancerStatusNetworking{PublicIPv4Address: &tt.address}
-			if got := toLBStatus(lb, service).Ingress; !reflect.DeepEqual(got, tt.want) {
+			if got := toLBStatus(lb, service, false).Ingress; !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("ingress = %+v, want %+v", got, tt.want)
 			}
 		})
@@ -337,11 +343,20 @@ func TestValidateService(t *testing.T) {
 			wantErr: "node-port allocation",
 		},
 		{
-			name: "internal load balancer is rejected",
+			name: "internal load balancer is supported",
 			mutate: func(s *v1.Service) {
 				s.Annotations = map[string]string{annotationLBType: lbTypeInternal}
 			},
-			wantErr: "requires a public IP",
+		},
+		{
+			name: "internal load balancer with a public IP ref is rejected",
+			mutate: func(s *v1.Service) {
+				s.Annotations = map[string]string{
+					annotationLBType:      lbTypeInternal,
+					annotationPublicIPRef: "static-ip",
+				}
+			},
+			wantErr: "has no public IP",
 		},
 		{
 			name: "local traffic policy with a health check node port is supported",
@@ -408,7 +423,7 @@ func TestValidateService(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(service)
 			}
-			err := validateService(service)
+			err := validateService(service, ccmconfig.StackTypeIPv4Only)
 			if tt.wantErr == "" && err != nil {
 				t.Fatalf("validateService() error = %v", err)
 			}
@@ -759,6 +774,26 @@ func TestGetLoadBalancerPartialStack(t *testing.T) {
 	}
 }
 
+// Releasing the finalizer on a gateway 404 would leak the load balancer.
+func TestGatewayNotFoundKeepsFinalizer(t *testing.T) {
+	gatewayErr := &evroc.APIError{StatusCode: http.StatusNotFound, Reason: "Not Found"}
+	ctx := context.Background()
+	service := testService("api", "default")
+
+	lb := newTestLB(&recordingLBClient{getErr: gatewayErr}, &recordingPublicIPs{getErr: evroc.ErrNotFound})
+	if _, _, err := lb.GetLoadBalancer(ctx, "cluster", service); err == nil {
+		t.Error("GetLoadBalancer() treated a gateway 404 as a missing load balancer")
+	}
+	if err := lb.EnsureLoadBalancerDeleted(ctx, "cluster", service); err == nil {
+		t.Error("EnsureLoadBalancerDeleted() treated a gateway 404 as a missing load balancer")
+	}
+
+	lb = newTestLB(&recordingLBClient{}, &recordingPublicIPs{getErr: gatewayErr})
+	if _, _, err := lb.GetLoadBalancer(ctx, "cluster", service); err == nil {
+		t.Error("GetLoadBalancer() treated a gateway 404 as a missing public IP")
+	}
+}
+
 func TestDeletionRetriesAfterFrontendDisappears(t *testing.T) {
 	client := &recordingLBClient{dependents: true}
 	ips := &recordingPublicIPs{ip: testPublicIP("managed-ip", "192.0.2.1")}
@@ -796,7 +831,7 @@ func TestHealthCheckHostAnnotation(t *testing.T) {
 		t.Run("accepts "+host, func(t *testing.T) {
 			service := testService("api", "default")
 			service.Annotations = map[string]string{annotationHealthCheckPath: "/healthz", annotationHealthCheckHost: host}
-			if err := validateService(service); err != nil {
+			if err := validateService(service, ccmconfig.StackTypeIPv4Only); err != nil {
 				t.Fatalf("validateService() error = %v", err)
 			}
 		})
@@ -825,7 +860,7 @@ func TestHealthCheckHostAnnotation(t *testing.T) {
 	t.Run("requires HTTP path", func(t *testing.T) {
 		service := testService("api", "default")
 		service.Annotations = map[string]string{annotationHealthCheckHost: "health.example.com"}
-		if err := validateService(service); err == nil || !strings.Contains(err.Error(), "requires ccm.evroc.com/health-check-path") {
+		if err := validateService(service, ccmconfig.StackTypeIPv4Only); err == nil || !strings.Contains(err.Error(), "requires ccm.evroc.com/health-check-path") {
 			t.Fatalf("error = %v", err)
 		}
 	})
@@ -834,7 +869,7 @@ func TestHealthCheckHostAnnotation(t *testing.T) {
 		service.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
 		service.Spec.HealthCheckNodePort = 31000
 		service.Annotations = map[string]string{annotationHealthCheckHost: "health.example.com"}
-		if err := validateService(service); err == nil || !strings.Contains(err.Error(), "always health checks") {
+		if err := validateService(service, ccmconfig.StackTypeIPv4Only); err == nil || !strings.Contains(err.Error(), "always health checks") {
 			t.Fatalf("error = %v", err)
 		}
 	})

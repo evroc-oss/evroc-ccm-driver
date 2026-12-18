@@ -85,7 +85,7 @@ kubectl create secret generic evroc-ccm-config \
 
 ```bash
 helm install evroc-ccm oci://ghcr.io/evroc-oss/charts/evroc-ccm \
-  --version 0.6.0 \
+  --version 0.7.0 \
   --namespace evroc-system \
   --set evroc.existingConfigSecret=evroc-ccm-config
 ```
@@ -194,8 +194,8 @@ the CCM in the following ways:
 | `ccm.evroc.com/health-check-path` | none | Health check with an HTTP GET of this path instead of a TCP connect, so a backend that accepts connections but is not ready is drained. Not allowed with `externalTrafficPolicy: Local` |
 | `ccm.evroc.com/health-check-host` | platform default | Override the HTTP health-check Host header with a lowercase hostname or IPv4 address, without a scheme or port. Requires `health-check-path`. Not allowed with `externalTrafficPolicy: Local` |
 | `ccm.evroc.com/tls-hostnames` | none | Comma-separated hostnames, each optionally starting with a `*.` wildcard on dedicated load balancers only. Every Service port becomes a TLS passthrough listener that routes by the server name (SNI) the client sends: connections for these hostnames are passed, still encrypted, to the backend, which terminates TLS itself; connections with any other server name, or none, are rejected. Removing the annotation returns the Service to TCP listeners. See the [TLS passthrough example](examples/06-tls-passthrough.yaml) |
-| `ccm.evroc.com/shared-load-balancer` | none | Name or fully qualified reference (`/loadbalancer/projects/PROJECT_ID/regions/se-sto/loadBalancers/LB_NAME`) of an existing load balancer in the CCM's own project and region, to attach the Service to instead of creating one. Requires explicit `tls-hostnames` without wildcards. For each Service port, the shared load balancer must already have a TLS listener on that port; the CCM adds the Service's TLS route to it and removes it when the Service is deleted. Several Services can then share one address and are told apart by server name. The CCM creates only the backend pool, backend services and TLS routes: it never creates, deletes or otherwise changes the shared load balancer or its public IP. A listener accepts a limited number of routes (32 by default); a Service that does not fit stays pending with an error. Set it when the Service is created and leave it: switching a Service between a dedicated and a shared load balancer, in either direction, or between two shared load balancers, is not supported. Adding, removing or changing the annotation later leaves the Service where it is, with an error event, until it is deleted and recreated. Cannot be combined with `public-ip-ref`. See the [shared load balancer example](examples/07-shared-load-balancer.yaml) |
-| `ccm.evroc.com/lb-type` | `external` | Only `external` is supported. `internal` is rejected, since the evroc API requires a public IP on every load balancer |
+| `ccm.evroc.com/shared-load-balancer` | none | Name or fully qualified reference (`/loadbalancer/projects/PROJECT_ID/regions/se-sto/loadBalancers/LB_NAME`) of an existing load balancer in the CCM's own project and region, to attach the Service to instead of creating one. Requires explicit `tls-hostnames` without wildcards. For each Service port, the shared load balancer must already have a TLS listener on that port; the CCM adds the Service's TLS route to it and removes it when the Service is deleted. Several Services can then share one address and are told apart by server name. The CCM creates only the backend pool, backend services and TLS routes: it never creates, deletes or otherwise changes the shared load balancer or its public IP. A listener accepts a limited number of routes (32 by default); a Service that does not fit stays pending with an error. Set it when the Service is created and leave it: switching a Service between a dedicated and a shared load balancer, in either direction, or between two shared load balancers, is not supported. Adding, removing or changing the annotation later leaves the Service where it is, with an error event, until it is deleted and recreated. Cannot be combined with `public-ip-ref` or `lb-type: internal`. See the [shared load balancer example](examples/07-shared-load-balancer.yaml) |
+| `ccm.evroc.com/lb-type` | `external` | Set to [`internal`](#internal-load-balancers) for private IPv4 or IPv6 addresses. Recreate the Service to change the type. |
 
 When `health-check-host` is absent or empty, the CCM uses the platform default.
 For a virtual host, set it to a value such as `health.example.com`. This changes
@@ -204,11 +204,41 @@ only the HTTP Host header, not the backend IP or port. Removing it clears the ov
 When all backends are unhealthy, the platform can still forward traffic to them;
 successful frontend traffic alone does not prove health checks are passing.
 
+### Internal load balancers
+
+Set `ccm.evroc.com/lb-type: internal` on a Service to give it one private address
+per configured zone. The CCM allocates no public IP and rejects
+`ccm.evroc.com/public-ip-ref` on internal Services.
+
+Configure `loadbalancers.backendNetwork` with a VPC and subnets in the CCM's
+project and region. The frontend defaults to the backend subnets.
+Set `loadbalancers.frontendNetwork: {a: vip-a, b: vip-b}` to select separate
+subnets in the same VPC, one per backend zone, for all internal Services.
+
+On dual-stack clusters, set `spec.ipFamilies: [IPv6]` and
+`spec.ipFamilyPolicy: SingleStack` on the Service to publish IPv6 while retaining
+IPv4 backends. Use IPv6-only frontend subnets to prevent IPv4 allocation.
+IPv4 Services require dual-stack frontend subnets. Single-stack clusters use
+their own address family.
+
+The CCM waits for every zone to have an address before publishing them in
+Service status, sorted by zone. To change the network or load balancer type,
+delete and recreate the Service.
+
+Changing `loadbalancers.backendNetwork` or `loadbalancers.frontendNetwork`, for
+example to add a zone, also affects internal Services that already exist. They
+keep their addresses, but the CCM stops updating their ports and nodes and
+reports an error event until you restore the configuration or recreate them.
+
+Inside the cluster, kube-proxy sends traffic for these addresses straight to the
+pods and bypasses the load balancer. With `ccm.evroc.com/proxy-protocol`, such
+connections arrive without the PROXY header.
 
 ### Service status
 
 Once the load balancer has a public IPv4 address, a dedicated Service reports
-it in `status.loadBalancer.ingress[].ip`. A shared Service reports each TLS
+it in `status.loadBalancer.ingress[].ip`. An internal Service reports one private
+address per zone there instead. A shared Service reports each TLS
 hostname in `status.loadBalancer.ingress[].hostname` and leaves `ip` unset.
 This keeps kube-proxy from sending in-cluster traffic directly to one Service
 and bypassing the load balancer's SNI routing.
@@ -234,7 +264,7 @@ still controls application connections. Switching back to `Cluster` restores
 health-check inheritance of the application PROXY setting. This requires the
 platform's `healthCheck.disableProxyProtocol` API support.
 
-This release uses evroc Go SDK `v0.13.0`.
+This release uses evroc Go SDK `v0.15.0`.
 
 Keep in mind:
 
@@ -261,7 +291,7 @@ Service never appears healthy while behaving differently from what it asked for:
 | non-TCP `ports[].protocol` | evroc load balancer listeners currently support TCP only |
 | `allocateLoadBalancerNodePorts: false` | evroc load balancers forward to node ports |
 | `sessionAffinity: ClientIP` | evroc backend services have no session affinity setting |
-| Any `ipFamilies` containing `IPv6` | evroc load balancer frontends currently support IPv4 only; partially implementing a requested dual-stack load balancer would be misleading |
+| `ipFamilies` containing `IPv6`, except on single-family internal Services on dual-stack or IPv6-only clusters | external load balancer frontends support IPv4 only; partially implementing a requested dual-stack load balancer would be misleading |
 
 ## Security considerations
 

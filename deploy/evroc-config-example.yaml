@@ -71,7 +71,8 @@ context:
 #         subnetID: "subnet-a"
 #       - zone: "b"
 #         subnetID: "subnet-b"
+#   # Internal frontends default to the backend subnets.
+#   # frontendNetwork: {a: vip-a, b: vip-b}
 #   # One of "ipv4-only" (default), "dual-stack", or "ipv6-only".
-#   # Load balancer frontends are always IPv4; "ipv6-only" makes the load
-#   # balancer reach backends over IPv6.
+#   # With "ipv6-only", nodes and internal frontends use IPv6. Public IPs remain IPv4.
 #   stackType: "ipv4-only"

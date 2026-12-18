@@ -5,11 +5,9 @@ package evroc
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/url"
 
-	evroc "github.com/evroc-oss/evroc-go-sdk"
 	"github.com/evroc-oss/evroc-go-sdk/loadbalancer"
 )
 
@@ -84,7 +82,7 @@ func (o resourceOwner) checkLBResource(ctx context.Context, client *loadbalancer
 // not an error.
 func (o resourceOwner) deleteLBResource(ctx context.Context, client *loadbalancer.Client, kind, name string) error {
 	if err := o.checkLBResource(ctx, client, kind, name); err != nil {
-		if errors.Is(err, evroc.ErrNotFound) {
+		if isNotFound(err) {
 			return nil
 		}
 		return err
