@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-18
+
+### Added
+
+- Set `ccm.evroc.com/lb-type: internal` for one private address per zone. This requires `loadbalancers.backendNetwork`. Use `loadbalancers.frontendNetwork` for separate frontend subnets. IPv6-only Services are supported on dual-stack and IPv6-only clusters.
+
+### Changed
+
+- Update `evroc-go-sdk` to v0.15.0.
+- Reject load balancer type changes. Network changes block internal load balancer updates and trigger a warning for external load balancers.
+- Report why a load balancer is not ready in the Service's event.
+
 ## [0.6.0] - 2026-12-09
 
 ### Added
@@ -99,7 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Initial version.
 
-[Unreleased]: https://github.com/evroc-oss/evroc-ccm-driver/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/evroc-oss/evroc-ccm-driver/compare/v0.7.0...HEAD
 [0.1.2]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.1.2
 [0.1.3]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.1.3
 [0.2.0]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.2.0
@@ -116,3 +128,4 @@ Initial version.
 [0.4.3]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.4.3
 [0.5.0]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.5.0
 [0.6.0]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.6.0
+[0.7.0]: https://github.com/evroc-oss/evroc-ccm-driver/releases/tag/v0.7.0

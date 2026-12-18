@@ -11,11 +11,12 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+
+	ccmconfig "github.com/evroc-oss/evroc-ccm-driver/pkg/config"
 )
 
 const (
-	// annotationLBType selects the load balancer's addressing. Only "external"
-	// is supported today; see lbTypeInternal.
+	// annotationLBType defaults to external and is immutable after creation.
 	annotationLBType = "ccm.evroc.com/lb-type"
 
 	// annotationProxyProtocol enables PROXY protocol on the backend services.
@@ -43,15 +44,7 @@ const (
 	// services can share one address and be told apart by server name.
 	annotationSharedLoadBalancer = "ccm.evroc.com/shared-load-balancer"
 
-	// lbTypeExternal is a load balancer reachable from outside the VPC through
-	// a public IP. This is the default.
 	lbTypeExternal = "external"
-
-	// lbTypeInternal is a load balancer reachable only from within the VPC.
-	// The evroc LoadBalancer API requires a publicIPRef on every load balancer
-	// and offers no internal-only mode, so this is rejected rather than
-	// silently provisioning a public address for a service asking to be
-	// private. When the API gains support, this is where it hooks in.
 	lbTypeInternal = "internal"
 )
 
@@ -69,7 +62,7 @@ func (e *unsupportedServiceError) Error() string {
 
 // validateService rejects services requesting behaviour the evroc load
 // balancer cannot provide.
-func validateService(service *v1.Service) error {
+func validateService(service *v1.Service, stackType string) error {
 	if err := validatePorts(service); err != nil {
 		return err
 	}
@@ -88,10 +81,13 @@ func validateService(service *v1.Service) error {
 	if err := validateTLSHostnames(service); err != nil {
 		return err
 	}
+	if wantsInternal(service) && sharedLoadBalancerName(service) != "" {
+		return &unsupportedServiceError{field: annotationLBType, reason: "internal load balancers cannot use a shared public frontend"}
+	}
 	if err := validateSharedLoadBalancer(service); err != nil {
 		return err
 	}
-	return validateIPFamilies(service)
+	return validateIPFamilies(service, stackType)
 }
 
 func validatePorts(service *v1.Service) error {
@@ -115,16 +111,22 @@ func validatePorts(service *v1.Service) error {
 	return nil
 }
 
+func wantsInternal(service *v1.Service) bool {
+	return service.Annotations[annotationLBType] == lbTypeInternal
+}
+
 func validateLBType(service *v1.Service) error {
 	switch t := service.Annotations[annotationLBType]; t {
 	case "", lbTypeExternal:
 		return nil
 	case lbTypeInternal:
-		return &unsupportedServiceError{
-			field: fmt.Sprintf("annotation %s=%s", annotationLBType, lbTypeInternal),
-			reason: "the evroc load balancer API requires a public IP on every load balancer, " +
-				"so an internal-only load balancer cannot be created",
+		if strings.TrimSpace(service.Annotations[annotationPublicIPRef]) != "" {
+			return &unsupportedServiceError{
+				field:  fmt.Sprintf("annotation %s=%s", annotationLBType, lbTypeInternal),
+				reason: fmt.Sprintf("an internal load balancer has no public IP, so the %s annotation cannot be used with it", annotationPublicIPRef),
+			}
 		}
+		return nil
 	default:
 		return &unsupportedServiceError{
 			field:  fmt.Sprintf("annotation %s=%s", annotationLBType, t),
@@ -234,21 +236,24 @@ func validateSessionAffinity(service *v1.Service) error {
 	return nil
 }
 
-// validateIPFamilies is the admission boundary for frontend address-family
-// support. Reject any Service assigned an IPv6 family rather than silently
-// creating only the IPv4 half of a requested dual-stack load balancer. PublicIP
-// allocation and status extraction have matching boundaries in
-// newPublicIPRequest and publicIPAddress. When the LoadBalancer and PublicIP APIs
-// support IPv6, update those three places together.
-//
-// Reaching backends over IPv6 is a separate concern, configured cluster-wide
-// by loadbalancers.stackType rather than per Service.
-func validateIPFamilies(service *v1.Service) error {
+// External load balancers require a public IPv4 address.
+func validateIPFamilies(service *v1.Service, stackType string) error {
+	supported, reason := v1.IPv4Protocol, "evroc load balancer frontends support IPv4 only"
+	if wantsInternal(service) {
+		reason = "internal load balancers require a single IP family supported by the cluster"
+		if stackType == ccmconfig.StackTypeDualStack && len(service.Spec.IPFamilies) == 1 && service.Spec.IPFamilies[0] == v1.IPv6Protocol {
+			return nil
+		}
+		if stackType == ccmconfig.StackTypeIPv6Only {
+			supported = v1.IPv6Protocol
+			reason = "loadbalancers.stackType is ipv6-only, so internal load balancers support IPv6 only"
+		}
+	}
 	for _, family := range service.Spec.IPFamilies {
-		if family == v1.IPv6Protocol {
+		if family != supported {
 			return &unsupportedServiceError{
 				field:  fmt.Sprintf("spec.ipFamilies: %v", service.Spec.IPFamilies),
-				reason: "evroc load balancer frontends support IPv4 only",
+				reason: reason,
 			}
 		}
 	}

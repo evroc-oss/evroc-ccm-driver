@@ -5,7 +5,6 @@ package evroc
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"path"
@@ -46,7 +45,7 @@ func (i *instances) InstanceExists(ctx context.Context, node *v1.Node) (bool, er
 
 	_, err := i.vms.Get(ctx, name)
 	if err != nil {
-		if errors.Is(err, evroc.ErrNotFound) {
+		if isNotFound(err) {
 			i.logger.Info("instance not found", "node", name)
 			return false, nil
 		}
@@ -63,7 +62,7 @@ func (i *instances) InstanceShutdown(ctx context.Context, node *v1.Node) (bool, 
 
 	vm, err := i.vms.Get(ctx, name)
 	if err != nil {
-		if errors.Is(err, evroc.ErrNotFound) {
+		if isNotFound(err) {
 			return false, cloudprovider.InstanceNotFound
 		}
 		return false, fmt.Errorf("failed to get VM %s: %w", name, err)
@@ -93,7 +92,7 @@ func (i *instances) InstanceMetadata(ctx context.Context, node *v1.Node) (*cloud
 
 	vm, err := i.vms.Get(ctx, name)
 	if err != nil {
-		if errors.Is(err, evroc.ErrNotFound) {
+		if isNotFound(err) {
 			return nil, cloudprovider.InstanceNotFound
 		}
 		return nil, fmt.Errorf("failed to get VM %s: %w", name, err)

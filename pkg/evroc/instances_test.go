@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"reflect"
 	"testing"
 
@@ -72,6 +73,7 @@ func testNode(name string) *v1.Node {
 
 func TestInstanceExists(t *testing.T) {
 	apiErr := errors.New("connection refused")
+	gatewayErr := &evroc.APIError{StatusCode: http.StatusNotFound, Reason: "Not Found"}
 	for _, tt := range []struct {
 		name    string
 		getErr  error
@@ -90,6 +92,15 @@ func TestInstanceExists(t *testing.T) {
 			name:    "API error",
 			getErr:  apiErr,
 			wantErr: apiErr,
+		},
+		{
+			name:   "not found with another reason",
+			getErr: &evroc.APIError{StatusCode: http.StatusNotFound, Reason: "NOT_FOUND"},
+		},
+		{
+			name:    "gateway 404 does not delete the node",
+			getErr:  gatewayErr,
+			wantErr: gatewayErr,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -296,6 +307,17 @@ func TestInstanceMetadataNotFound(t *testing.T) {
 	)
 	if !errors.Is(err, cloudprovider.InstanceNotFound) {
 		t.Errorf("InstanceMetadata() error = %v, want %v", err, cloudprovider.InstanceNotFound)
+	}
+}
+
+func TestGatewayNotFoundIsNotInstanceNotFound(t *testing.T) {
+	gatewayErr := &evroc.APIError{StatusCode: http.StatusNotFound, Reason: "Not Found"}
+	inst := testInstances(&mockVMGetter{err: gatewayErr})
+	if _, err := inst.InstanceShutdown(context.Background(), testNode("my-vm")); err == nil || errors.Is(err, cloudprovider.InstanceNotFound) {
+		t.Errorf("InstanceShutdown() error = %v, want the gateway error", err)
+	}
+	if _, err := inst.InstanceMetadata(context.Background(), testNode("my-vm")); err == nil || errors.Is(err, cloudprovider.InstanceNotFound) {
+		t.Errorf("InstanceMetadata() error = %v, want the gateway error", err)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	evroc "github.com/evroc-oss/evroc-go-sdk"
 	sdkconfig "github.com/evroc-oss/evroc-go-sdk/config"
@@ -23,6 +24,8 @@ import (
 type sdkRecorder struct {
 	conflict            bool
 	missingLoadBalancer bool
+	lbScheme            string
+	lbSubnetB           string // overrides the subnet for zone b
 	lbName              string
 	listener            string
 	methods             []string
@@ -59,7 +62,7 @@ func (r *sdkRecorder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.Method == http.MethodDelete {
 		r.deletes[path.Base(req.URL.Path)] = true
 		if r.missingLoadBalancer && strings.Contains(req.URL.Path, "/loadBalancers/") {
-			writeJSON(w, http.StatusNotFound, map[string]any{"reason": evroc.ReasonNotFound})
+			writeJSON(w, http.StatusNotFound, map[string]any{"reason": "NotFound"})
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -118,12 +121,27 @@ func (r *sdkRecorder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			"spec":     map[string]any{"backendServiceRef": "ref", "hostnames": []string{"app.example.com"}},
 		})
 	case strings.Contains(req.URL.Path, "/loadBalancers"):
+		spec := map[string]any{"publicIPRef": "/networking/projects/p/regions/r/publicIPs/ip"}
+		if r.lbScheme != "" {
+			spec = map[string]any{"scheme": r.lbScheme}
+		}
+		if r.lbScheme == "Internal" {
+			subnetB := testSubnetBRef
+			if r.lbSubnetB != "" {
+				subnetB = r.lbSubnetB
+			}
+			network := map[string]any{"vpcRef": testVPCRef, "subnets": []any{
+				map[string]any{"zone": "b", "subnetRef": subnetB},
+				map[string]any{"zone": "a", "subnetRef": testSubnetARef},
+			}}
+			spec["backendNetwork"], spec["frontendNetwork"] = network, network
+		}
 		writeJSON(w, successStatus(req.Method), map[string]any{
 			"metadata": map[string]any{"id": r.lbName, "userLabels": map[string]string{managedByLabel: "test-project"}},
-			"spec":     map[string]any{"publicIPRef": "/networking/projects/p/regions/r/publicIPs/ip"},
+			"spec":     spec,
 		})
 	default:
-		writeJSON(w, http.StatusNotFound, map[string]any{"reason": evroc.ReasonNotFound})
+		writeJSON(w, http.StatusNotFound, map[string]any{"reason": "NotFound"})
 	}
 }
 
@@ -212,7 +230,7 @@ func TestLBEnsureSDKContract(t *testing.T) {
 			case "GET " + base + "loadBalancers":
 				writeJSON(w, http.StatusOK, map[string]any{"items": []any{shared}})
 			case "GET " + base + "loadBalancers/" + lbName:
-				writeJSON(w, http.StatusNotFound, map[string]any{"reason": evroc.ReasonNotFound})
+				writeJSON(w, http.StatusNotFound, map[string]any{"reason": "NotFound"})
 			case "GET " + sharedPath:
 				writeJSON(w, http.StatusOK, shared)
 			case "PATCH " + sharedPath:
@@ -292,7 +310,7 @@ func TestLBEnsureSDKContract(t *testing.T) {
 		client := testSDKLBClient(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			if req.Method == http.MethodGet && req.URL.Path == sharedPath {
 				w.Header().Set("Content-Type", "application/json")
-				writeJSON(w, http.StatusNotFound, map[string]any{"reason": evroc.ReasonNotFound})
+				writeJSON(w, http.StatusNotFound, map[string]any{"reason": "NotFound"})
 				return
 			}
 			r.ServeHTTP(w, req)
@@ -656,7 +674,7 @@ func TestLBHasDependents(t *testing.T) {
 					if tt.pool {
 						writeJSON(w, http.StatusOK, map[string]any{"metadata": map[string]any{"id": lbPoolName(lbName), "userLabels": labels}})
 					} else {
-						writeJSON(w, http.StatusNotFound, map[string]any{"reason": evroc.ReasonNotFound})
+						writeJSON(w, http.StatusNotFound, map[string]any{"reason": "NotFound"})
 					}
 					return
 				}
@@ -676,6 +694,50 @@ func TestLBHasDependents(t *testing.T) {
 			exists, err := lbHasDependents(context.Background(), testSDKLBClient(t, handler), lbName, "test-project")
 			if exists != tt.wantExists || (err != nil) != tt.wantErr {
 				t.Fatalf("exists=%v err=%v; want exists=%v error=%v", exists, err, tt.wantExists, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestLBCleanupReportsGatewayNotFound(t *testing.T) {
+	gateway := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if path.Base(req.URL.Path) == "loadBalancers" {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"reason": "Not Found"})
+	})
+	err := lbCleanup(context.Background(), testSDKLBClient(t, gateway), "lb", []string{"http-80"}, "test-project")
+	if err == nil || !strings.Contains(err.Error(), `delete load balancer "lb"`) {
+		t.Errorf("lbCleanup() error = %v, want a failure to delete the load balancer", err)
+	}
+}
+
+func TestWaitForReadyReportsReason(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		status     int
+		conditions []any
+		want       string
+	}{
+		{name: "not ready", status: http.StatusOK, want: "Subnet does not exist (ProvisioningFailed)", conditions: []any{
+			map[string]any{"type": "Other", "status": "False", "reason": "No", "message": "no", "lastTransitionTime": "2026-01-01T00:00:00Z"},
+			map[string]any{"type": "Ready", "status": "False", "reason": "ProvisioningFailed", "message": "Subnet does not exist", "lastTransitionTime": "2026-01-01T00:00:00Z"},
+		}},
+		{name: "no condition", status: http.StatusOK, want: "timeout"},
+		{name: "lookup fails", status: http.StatusForbidden, want: "API error (403)"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &sdkLBClient{owner: "test-project", client: testSDKLBClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				writeJSON(w, tt.status, map[string]any{
+					"metadata": map[string]any{"id": "lb"}, "spec": map[string]any{}, "status": map[string]any{"conditions": tt.conditions},
+				})
+			}))}
+			_, err := client.WaitForReady(context.Background(), "lb", time.Millisecond)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("WaitForReady() error = %v, want %q", err, tt.want)
 			}
 		})
 	}
