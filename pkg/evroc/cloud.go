@@ -33,6 +33,9 @@ func init() {
 	cloudprovider.RegisterCloudProvider(ProviderName, newCloud)
 }
 
+// Version is reported in the User-Agent of evroc API requests.
+var Version = "dev"
+
 // newCloud is the factory function registered with the cloud provider framework.
 // The framework opens the --cloud-config file and passes its contents via configReader.
 func newCloud(configReader io.Reader) (cloudprovider.Interface, error) {
@@ -48,7 +51,7 @@ func newCloud(configReader io.Reader) (cloudprovider.Interface, error) {
 
 	logger := slog.Default().With("component", "evroc-ccm")
 
-	client, err := evroc.New(context.Background(), cfg.SDKConfig())
+	client, err := evroc.New(context.Background(), cfg.SDKConfig(), evroc.WithUserAgent("evroc-ccm-driver/"+Version))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create evroc SDK client: %w", err)
 	}
