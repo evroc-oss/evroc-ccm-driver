@@ -17,7 +17,7 @@ import (
 	"k8s.io/klog/v2"
 
 	// Import evroc cloud provider to trigger init() registration.
-	_ "github.com/evroc-oss/evroc-ccm-driver/pkg/evroc"
+	evrocccm "github.com/evroc-oss/evroc-ccm-driver/pkg/evroc"
 )
 
 // Set via -ldflags at build time.
@@ -29,6 +29,7 @@ var (
 
 func main() {
 	klog.Infof("evroc-ccm %s (commit: %s, built: %s)", version, gitCommit, buildDate)
+	evrocccm.Version = version
 
 	ccmOptions, err := options.NewCloudControllerManagerOptions()
 	if err != nil {
